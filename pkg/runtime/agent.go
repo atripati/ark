@@ -61,23 +61,40 @@ func classifyAgentStep(step int, isRetry bool, prevAction string) string {
 func classifyTaskType(task string) string {
 	t := strings.ToLower(task)
 
-	// ── Coding FIRST — coding intent overrides everything.
-	// A task with "write a function" is coding even if it has 10 commas.
-	// This MUST run before multi_step to prevent comma-counting from
-	// overriding clear coding intent. ──
-	codingSignals := []string{
+	// ── Explicit authoring intent FIRST — it overrides everything.
+	// A task with "write a function" is coding even if it has 10 commas or
+	// mentions "top"/"best". This MUST run before ranking and multi_step so
+	// neither comma-counting nor a ranking word overrides clear coding intent. ──
+	authoringSignals := []string{
 		"write code", "write a function", "write a go function",
 		"write a go ", "write a python", "write a rust",
 		"write a java", "write a typescript", "write a script",
-		"function", "implement", "debug", "fix the bug",
-		"refactor", "algorithm", "unit test", "code that",
 		"write a class", "write a method", "write a program",
-		"csv reader", "http handler", "api endpoint",
 		"generate code", "create a function", "build a function",
+		"fix the bug", "code that",
 	}
-	for _, sig := range codingSignals {
+	for _, sig := range authoringSignals {
 		if strings.Contains(t, sig) {
 			return "coding"
+		}
+	}
+
+	// ── Coding vocabulary — coding only when the task is not a lookup. ──
+	// Words like "algorithm", "implement" or "debug" describe code, but they also
+	// describe things people search for: "find the top algorithm repos on github"
+	// is a data question. Classifying it as coding would skip the grounding gate
+	// and let the model answer from its own recollection instead of calling a
+	// tool. A task that opens by asking for data is never coding on vocabulary
+	// alone.
+	if !isLookupLed(t) {
+		codingVocabulary := []string{
+			"function", "implement", "debug", "refactor", "algorithm",
+			"unit test", "csv reader", "http handler", "api endpoint",
+		}
+		for _, sig := range codingVocabulary {
+			if strings.Contains(t, sig) {
+				return "coding"
+			}
 		}
 	}
 
@@ -122,6 +139,22 @@ func classifyTaskType(task string) string {
 	}
 
 	return "general"
+}
+
+// isLookupLed reports whether a (lowercased) task opens by asking for existing
+// data rather than asking for something to be produced. It is what separates
+// "implement a rate limiter" from "which repos implement a rate limiter".
+func isLookupLed(t string) bool {
+	t = strings.TrimSpace(t)
+	for _, lead := range []string{
+		"find ", "search ", "list ", "show ", "get ", "fetch ", "look up ",
+		"which ", "what ", "who ", "where ", "how many ",
+	} {
+		if strings.HasPrefix(t, lead) {
+			return true
+		}
+	}
+	return false
 }
 
 // Governor holds the verifier and registry — the "Teacher" layer.
@@ -1112,7 +1145,12 @@ func (a *Agent) Run(taskID, task string) *TaskResult {
 		// with the verified fixed code. This guarantees the user sees
 		// exactly what was compiled and tested — no mismatches.
 		if verification.FixedCode != "" && taskType == "coding" {
-			finalText = "```go\n" + verification.FixedCode + "\n```"
+			// Label the block with the language that was actually verified.
+			fence := verification.FixedLanguage
+			if fence == "unknown" {
+				fence = ""
+			}
+			finalText = "```" + fence + "\n" + verification.FixedCode + "\n```"
 			result.Output = finalText
 		}
 
