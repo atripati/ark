@@ -96,6 +96,95 @@ func TestNoToolsNoGroundingGate(t *testing.T) {
 	}
 }
 
+func TestFinalSynthesisWhenStepBudgetExhausted(t *testing.T) {
+	// The model loops on tool calls and never emits a final answer before the
+	// step budget runs out. Every tool step succeeds, so the task must still
+	// succeed — via a forced final synthesis — rather than report the old
+	// "N successful steps / task failed".
+	mgr := ctx.NewManager(ctx.DefaultBudget(200000))
+	mgr.RegisterTool("github_list_repos", "github_list_repos",
+		"list repos: list GitHub repositories for a user",
+		`{"name":"github_list_repos"}`)
+	engine := ctx.NewEngine(mgr, ctx.DefaultEngineConfig())
+
+	// MaxSteps tool calls that all succeed, then a final answer that the loop
+	// never reaches — it is consumed by the post-loop synthesis call instead.
+	executor := &MockExecutor{
+		Responses: []MockResponse{
+			{ToolName: "github_list_repos", Params: map[string]interface{}{"user": "openai"}},
+			{ToolName: "github_list_repos", Params: map[string]interface{}{"user": "openai"}},
+			{ToolName: "github_list_repos", Params: map[string]interface{}{"user": "openai"}},
+			{Text: "OpenAI's repositories include whisper."},
+		},
+	}
+	tools := &MockToolHandler{
+		Results: map[string]string{
+			"github_list_repos": `[{"name":"whisper","stars":50000}]`,
+		},
+	}
+
+	agent := NewAgent(engine, executor, tools, AgentConfig{MaxSteps: 3, MaxRetriesPerTool: 3, TotalTimeout: 30 * time.Second, Verbose: false})
+	result := agent.Run("synthesis-test", "list repos for openai")
+
+	if !result.Success {
+		t.Fatalf("task should succeed via final synthesis; got failure with %d steps", len(result.Steps))
+	}
+	if result.Output == "" {
+		t.Error("synthesis should produce a non-empty answer")
+	}
+
+	toolCalls := 0
+	for _, step := range result.Steps {
+		if step.Action == "tool_call" {
+			toolCalls++
+		}
+	}
+	if toolCalls == 0 {
+		t.Error("expected successful tool calls before synthesis")
+	}
+	last := result.Steps[len(result.Steps)-1]
+	if last.Action != "complete" {
+		t.Errorf("final step should be a synthesized completion, got %q", last.Action)
+	}
+	t.Logf("Synthesized after %d tool steps: %s", toolCalls, result.Output[:min(80, len(result.Output))])
+}
+
+func TestNoSynthesisWithoutToolData(t *testing.T) {
+	// If the budget runs out with no successful tool data, there is nothing to
+	// synthesize from — the run must NOT fabricate a "complete" answer.
+	mgr := ctx.NewManager(ctx.DefaultBudget(200000))
+	mgr.RegisterTool("github_list_repos", "github_list_repos",
+		"list repos: list GitHub repositories for a user",
+		`{"name":"github_list_repos"}`)
+	engine := ctx.NewEngine(mgr, ctx.DefaultEngineConfig())
+
+	// Every tool call fails, so toolCallSucceeded is never set.
+	executor := &MockExecutor{
+		Responses: []MockResponse{
+			{ToolName: "github_list_repos", Params: map[string]interface{}{"user": "openai"}},
+			{ToolName: "github_list_repos", Params: map[string]interface{}{"user": "openai"}},
+			{ToolName: "github_list_repos", Params: map[string]interface{}{"user": "openai"}},
+		},
+	}
+	tools := &MockToolHandler{
+		Errors: map[string]error{
+			"github_list_repos": &mockError{msg: "github API returned 503: service unavailable"},
+		},
+	}
+
+	agent := NewAgent(engine, executor, tools, AgentConfig{MaxSteps: 3, MaxRetriesPerTool: 5, TotalTimeout: 30 * time.Second, Verbose: false})
+	result := agent.Run("no-data-test", "list repos for openai")
+
+	if result.Success {
+		t.Error("task should not report success when no tool data was gathered")
+	}
+	for _, step := range result.Steps {
+		if step.Action == "complete" {
+			t.Error("no synthesized completion should be produced without tool data")
+		}
+	}
+}
+
 func TestErrorTaxonomyClassification(t *testing.T) {
 	tests := []struct {
 		errMsg   string

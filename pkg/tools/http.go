@@ -143,6 +143,23 @@ func (r *Router) GetTool(name string) *Tool { return r.tools[name] }
 func (r *Router) GetExecutor() Executor     { return r.executor }
 
 // toolNames returns sorted list of registered tool names (for error messages).
+// IsWriteTool reports whether a registered tool mutates state. It reads the
+// same Metadata["type"] the router already enforces against AllowWrite, so
+// there is exactly one source of truth for what counts as a write and no second
+// list that can drift out of sync.
+//
+// Callers use this to avoid offering write tools to the model at all when writes
+// are disabled: such a tool can only ever be rejected, so loading it spends
+// context tokens to create a guaranteed failure path.
+func (r *Router) IsWriteTool(name string) bool {
+	t, ok := r.tools[name]
+	if !ok || t.Metadata == nil {
+		return false
+	}
+	toolType, _ := t.Metadata["type"].(string)
+	return toolType == "write"
+}
+
 func (r *Router) toolNames() []string {
 	names := make([]string, 0, len(r.tools))
 	for name := range r.tools {

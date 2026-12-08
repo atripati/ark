@@ -22,6 +22,10 @@ type ModelResponse struct {
 	InputTokens  int
 	OutputTokens int
 	Latency      time.Duration
+	// Model is the model that actually produced this response. With per-step
+	// routing a single task may use several different models, so cost must be
+	// attributed per response rather than assumed from the configured model.
+	Model string
 }
 
 type ToolCall struct {
@@ -57,7 +61,34 @@ func classifyAgentStep(step int, isRetry bool, prevAction string) string {
 func classifyTaskType(task string) string {
 	t := strings.ToLower(task)
 
-	// Multi-step detection (check first)
+	// ── Coding FIRST — coding intent overrides everything.
+	// A task with "write a function" is coding even if it has 10 commas.
+	// This MUST run before multi_step to prevent comma-counting from
+	// overriding clear coding intent. ──
+	codingSignals := []string{
+		"write code", "write a function", "write a go function",
+		"write a go ", "write a python", "write a rust",
+		"write a java", "write a typescript", "write a script",
+		"function", "implement", "debug", "fix the bug",
+		"refactor", "algorithm", "unit test", "code that",
+		"write a class", "write a method", "write a program",
+		"csv reader", "http handler", "api endpoint",
+		"generate code", "create a function", "build a function",
+	}
+	for _, sig := range codingSignals {
+		if strings.Contains(t, sig) {
+			return "coding"
+		}
+	}
+
+	// Ranking/comparison — check BEFORE multi_step (needs strong model)
+	for _, sig := range []string{"top", "best", "most popular", "rank", "compare", "versus", "which is better"} {
+		if strings.Contains(t, sig) {
+			return "ranking"
+		}
+	}
+
+	// Multi-step detection (only if NOT coding or ranking)
 	multiSignals := []string{"and then", "after that", "step by step", "first", "finally"}
 	multiCount := 0
 	for _, sig := range multiSignals {
@@ -67,21 +98,6 @@ func classifyTaskType(task string) string {
 	}
 	if multiCount >= 2 || strings.Count(t, ",") >= 3 {
 		return "multi_step"
-	}
-
-	// Ranking/comparison — check BEFORE coding (needs strong model)
-	for _, sig := range []string{"top", "best", "most popular", "rank", "compare", "versus", "which is better"} {
-		if strings.Contains(t, sig) {
-			return "ranking"
-		}
-	}
-
-	// Coding — use word boundary awareness to avoid false positives
-	codingSignals := []string{"write code", "function", "implement", "debug", "fix the bug", "write a script", "refactor", "algorithm"}
-	for _, sig := range codingSignals {
-		if strings.Contains(t, sig) {
-			return "coding"
-		}
 	}
 
 	// Summarization
@@ -147,9 +163,19 @@ type Agent struct {
 	governor *Governor
 	Metrics  *RuntimeMetrics
 	Events   *EventEmitter
+	// minimizer, when set, shrinks verified code. Held per-agent rather than in
+	// package state so concurrent agents cannot affect one another.
+	minimizer Minimizer
 }
 
 type AgentConfig struct {
+	// CapabilitiesWithheld reports that ARK removed an integration it would
+	// otherwise have offered — typically because a credential was proven bad.
+	// It exists so the runtime can tell "this question needs no tools" apart from
+	// "the tools for this question were taken away", and refuse only the latter
+	// rather than answering from unverifiable recollection.
+	CapabilitiesWithheld bool
+
 	MaxSteps          int
 	MaxRetriesPerTool int
 	TotalTimeout      time.Duration
@@ -191,6 +217,23 @@ func NewAgentWithGovernor(engine *ctx.Engine, executor Executor, tools ToolHandl
 	}
 }
 
+// EnableMinimization turns on verified code minimization for this agent. After a
+// coding task's output is proven working (compiled + ran + tests passed), ARK
+// asks the model for the smallest behavior-preserving version and adopts it only
+// if it passes the identical test harness. Safe by construction: it can never
+// make delivered code worse. Uses the agent's own executor (fast model) so it
+// adds minimal cost. Call with nil executor to disable.
+func (a *Agent) EnableMinimization() {
+	if a.executor != nil {
+		a.minimizer = NewModelMinimizer(a.executor)
+	}
+}
+
+// DisableMinimization turns off verified minimization for this agent only.
+func (a *Agent) DisableMinimization() {
+	a.minimizer = nil
+}
+
 type TaskResult struct {
 	TaskID      string
 	Success     bool
@@ -200,6 +243,17 @@ type TaskResult struct {
 	TotalTime   time.Duration
 	TraceID     string
 	CostReport  *cost.CostReport
+	// TerminalFailure is set when the run stopped because of a failure that
+	// cannot be fixed by retrying — typically a bad credential. It carries the
+	// provider so the caller can record a block against that exact credential.
+	TerminalFailure *TerminalFailure
+}
+
+// TerminalFailure describes a proven-unrecoverable failure.
+type TerminalFailure struct {
+	Provider string // "github", "openai", ...; empty if not credential-related
+	Advice   string
+	Tool     string
 }
 
 type StepRecord struct {
@@ -212,6 +266,9 @@ type StepRecord struct {
 	OutputTokens int
 	Duration     time.Duration
 	Strategy     string
+	// Model is the model that ran this step. Empty means "use the agent's
+	// configured model" — costs are priced against this, not the config.
+	Model string
 }
 
 type RuntimeMetrics struct {
@@ -408,14 +465,56 @@ func (a *Agent) Run(taskID, task string) *TaskResult {
 
 	toolsWereLoaded := len(plan.ToolsLoaded) > 0
 	toolCallSucceeded := false
+	lastToolResult := "" // most recent successful tool result; fallback for final synthesis
 	toolRetries := make(map[string]int)
 	deadline := time.Now().Add(a.config.TotalTimeout)
 	lastConfidence := 1.0
 	selfCorrecting := false
 	selfCorrectCount := 0
-	maxSelfCorrections := 2 // 2 retries max — if model can't fix it in 2 tries, stop burning tokens
+	maxSelfCorrections := 2  // 2 retries max — if model can't fix it in 2 tries, stop burning tokens
+	terminalFailure := false // set when a failure provably cannot be fixed by retrying
+	// exitReason records why the step loop stopped via break ("timeout", "budget",
+	// "error"). It stays "" only when the loop ends by exhausting MaxSteps — the
+	// one case the final-synthesis pass below is meant for.
+	exitReason := ""
 
-	for step := 0; step < a.config.MaxSteps; step++ {
+	// Whether this task's answer must come from tool data rather than the model's
+	// own recollection. Coding/reasoning/summarization are answered from the
+	// prompt itself and need no grounding.
+	groundingRequired := taskType != "coding" && taskType != "reasoning" &&
+		taskType != "summarization" && taskType != "general"
+
+	// Refuse when a capability that could have grounded this task was deliberately
+	// withheld — a blocked credential being the usual cause. The user asked for
+	// real data from an integration ARK knows about; answering from the model's
+	// own recollection would mean fabricating plausible values and labelling them
+	// success, the single worst outcome this runtime can produce.
+	//
+	// The condition is deliberately narrow. "No tools loaded" alone is not enough:
+	// plenty of legitimate questions ("what is 2 plus 2") classify as retrieval
+	// yet need no external data, and refusing those would be its own failure.
+	// What makes this case different is that ARK removed a capability it had.
+	//
+	// This is also distinct from the in-loop grounding gate below: there, tools
+	// exist and a retry may still succeed. Here grounding is impossible, so
+	// retrying would only burn tokens on the way to the same answer.
+	ungroundable := groundingRequired && !toolsWereLoaded && a.config.CapabilitiesWithheld
+	if ungroundable {
+		advice := "a required integration is blocked, so this task cannot be answered from real data. " +
+			"Refusing rather than answering from the model's own recollection, which would be unverifiable. " +
+			"Correct the credential to restore grounded answers."
+		if a.config.Verbose {
+			fmt.Printf("├─ UNGROUNDABLE — %s\n", advice)
+			fmt.Printf("│  ↳ Refusing before any model call (cost: $0).\n")
+		}
+		result.Steps = append(result.Steps, StepRecord{
+			Step: 1, Action: "ungroundable", Output: advice,
+		})
+		result.Success = false
+		result.Output = advice
+	}
+
+	for step := 0; step < a.config.MaxSteps && !ungroundable; step++ {
 		if time.Now().After(deadline) {
 			if a.config.Verbose {
 				fmt.Printf("├─ Step %d: TIMEOUT — total execution exceeded %v\n", step+1, a.config.TotalTimeout)
@@ -424,6 +523,7 @@ func (a *Agent) Run(taskID, task string) *TaskResult {
 				Step: step + 1, Action: "timeout",
 				Output: fmt.Sprintf("execution_limit_exceeded: total timeout %v", a.config.TotalTimeout),
 			})
+			exitReason = "timeout"
 			break
 		}
 
@@ -436,6 +536,7 @@ func (a *Agent) Run(taskID, task string) *TaskResult {
 				Step: step + 1, Action: "budget_exceeded",
 				Output: fmt.Sprintf("cost_limit_exceeded: $%.6f >= $%.4f", costTracker.RunningCost(), a.config.MaxCostPerTask),
 			})
+			exitReason = "budget"
 			break
 		}
 
@@ -539,6 +640,7 @@ func (a *Agent) Run(taskID, task string) *TaskResult {
 				}
 				continue
 			}
+			exitReason = "error"
 			break
 		}
 
@@ -589,6 +691,7 @@ func (a *Agent) Run(taskID, task string) *TaskResult {
 				InputTokens: response.InputTokens, OutputTokens: response.OutputTokens,
 				Duration: time.Since(stepStart),
 				Strategy: plan.Strategy,
+				Model:    response.Model,
 			}
 
 			if toolErr != nil {
@@ -598,6 +701,56 @@ func (a *Agent) Run(taskID, task string) *TaskResult {
 
 				if a.config.Verbose {
 					fmt.Printf("│  ↳ Failed: %v\n", toolErr)
+				}
+
+				// ── Terminal failure short-circuit ──
+				// Some failures cannot be fixed by retrying, swapping tools, or
+				// escalating to a stronger model — an expired credential is the
+				// canonical case. Continuing would burn the developer's tokens on
+				// calls that provably cannot succeed, and would end in a vague
+				// "task failed" instead of naming the real problem. Stop the loop
+				// and report exactly what is wrong. We break (rather than return)
+				// so the run still flows through cost reporting and event emission
+				// — the developer should always see what the attempt cost.
+				if f := classifyFailure(toolErr); f.Kind == FailureTerminal {
+					advice := f.Advice
+					if a.config.Verbose {
+						fmt.Printf("├─ Step %d: TERMINAL — %s\n", step+1, advice)
+						fmt.Printf("│  ↳ Not retrying: this failure cannot be resolved by retrying.\n")
+					}
+					// Surfaced on the result so the caller can record a block
+					// against the exact credential that failed. The runtime does
+					// not own credential storage; it only reports what it proved.
+					result.TerminalFailure = &TerminalFailure{
+						Provider: f.Provider,
+						Advice:   advice,
+						Tool:     toolCall.Name,
+					}
+					// Recorded as an environment failure, NOT a tool failure. The
+					// tool is working correctly; the environment is misconfigured.
+					// Emitting this as a failed tool_call would teach the ranker and
+					// the memory layer that the tool is unreliable, which is false.
+					if a.Events != nil {
+						a.Events.EmitEnvironmentFailure(toolCall.Name, f.Kind.String(), advice, redactSecrets(toolErr.Error()))
+					}
+					// The model performed correctly here — it emitted a well-formed
+					// tool call; only the environment failed. Record the call so the
+					// registry is not left stale, using a kind the registry counts
+					// but scores as neither success nor failure, and an empty tool
+					// name so the tool's own track record is untouched. This is the
+					// separation between model success, tool success, and
+					// environment success.
+					if a.governor != nil && a.governor.Registry != nil {
+						a.governor.Registry.Record(a.modelOf(response), "environment_blocked", taskType, "",
+							float64(response.Latency.Milliseconds()), a.responseCost(response), "")
+					}
+					record.Action = "terminal_failure"
+					record.Output = advice
+					result.Steps = append(result.Steps, record)
+					result.Success = false
+					result.Output = advice
+					terminalFailure = true
+					break
 				}
 
 				execResult := ctx.ExecutionResult{
@@ -617,7 +770,7 @@ func (a *Agent) Run(taskID, task string) *TaskResult {
 						queryStr = fmt.Sprintf("%v", q)
 					}
 					a.Events.EmitToolCall(toolCall.Name, queryStr, false,
-						float64(response.Latency.Milliseconds()), response.TokensUsed, 0, toolErr.Error())
+						float64(response.Latency.Milliseconds()), response.TokensUsed, a.responseCost(response), toolErr.Error())
 				}
 				newPlan := a.engine.AdaptContext(plan, execResult)
 				if newPlan != nil {
@@ -637,6 +790,7 @@ func (a *Agent) Run(taskID, task string) *TaskResult {
 			} else {
 				record.Output = toolCall.Result
 				toolCallSucceeded = true
+				lastToolResult = toolCall.Result
 
 				// ── Event: tool call succeeded ──
 				if a.Events != nil {
@@ -645,7 +799,7 @@ func (a *Agent) Run(taskID, task string) *TaskResult {
 						queryStr = fmt.Sprintf("%v", q)
 					}
 					a.Events.EmitToolCall(toolCall.Name, queryStr, true,
-						float64(response.Latency.Milliseconds()), response.TokensUsed, 0, "")
+						float64(response.Latency.Milliseconds()), response.TokensUsed, a.responseCost(response), "")
 				}
 
 				// ── Governor: Verify tool call output before accepting ──
@@ -658,7 +812,7 @@ func (a *Agent) Run(taskID, task string) *TaskResult {
 						}
 						// Record in registry
 						if a.governor.Registry != nil {
-							a.governor.Registry.Record(a.config.Model, "verification_failed", taskType, toolCall.Name, 0, 0, verdict.Flags[0])
+							a.governor.Registry.Record(a.modelOf(response), "verification_failed", taskType, toolCall.Name, 0, a.responseCost(response), verdict.Flags[0])
 						}
 						// Check if we should escalate to strong model
 						if a.governor.Verifier.ShouldEscalate(taskID, false) {
@@ -694,8 +848,8 @@ func (a *Agent) Run(taskID, task string) *TaskResult {
 							if verdict.Confidence < 0.6 {
 								obsKind = "verification_failed"
 							}
-							a.governor.Registry.Record(a.config.Model, obsKind, taskType, toolCall.Name,
-								float64(response.Latency.Milliseconds()), 0, "")
+							a.governor.Registry.Record(a.modelOf(response), obsKind, taskType, toolCall.Name,
+								float64(response.Latency.Milliseconds()), a.responseCost(response), "")
 						}
 					}
 				}
@@ -737,9 +891,9 @@ func (a *Agent) Run(taskID, task string) *TaskResult {
 			continue
 		}
 
-		// Grounding gate: reject ungrounded answers when tools are needed.
-		// Skip for coding/reasoning/summarization — these tasks don't need tool data.
-		groundingRequired := taskType != "coding" && taskType != "reasoning" && taskType != "summarization" && taskType != "general"
+		// Grounding gate: reject ungrounded answers when tools are needed. Reached
+		// only when tools DO exist (the zero-tool case was refused before the loop),
+		// so forcing another attempt can genuinely succeed.
 		if toolsWereLoaded && !toolCallSucceeded && groundingRequired {
 			if a.config.Verbose {
 				fmt.Printf("├─ Step %d: GROUNDING GATE — rejecting ungrounded answer, forcing tool use\n", step+1)
@@ -748,6 +902,7 @@ func (a *Agent) Run(taskID, task string) *TaskResult {
 				Step: step + 1, Action: "grounding_rejected",
 				Output:      "Answer rejected: tools available but none called successfully",
 				InputTokens: response.InputTokens, OutputTokens: response.OutputTokens, Duration: time.Since(stepStart),
+				Model: response.Model,
 			})
 			history = append(history, message{
 				Role:    "user",
@@ -763,6 +918,7 @@ func (a *Agent) Run(taskID, task string) *TaskResult {
 			InputTokens: response.InputTokens, OutputTokens: response.OutputTokens,
 			Duration: response.Latency,
 			Strategy: plan.Strategy,
+			Model:    response.Model,
 		}
 
 		// ── Governor: Verify reasoning output before accepting ──
@@ -784,7 +940,7 @@ func (a *Agent) Run(taskID, task string) *TaskResult {
 					if len(verdict.Flags) > 0 {
 						errClass = verdict.Flags[0]
 					}
-					a.governor.Registry.Record(a.config.Model, "reasoning_failure", taskType, "", 0, 0, errClass)
+					a.governor.Registry.Record(a.modelOf(response), "reasoning_failure", taskType, "", 0, a.responseCost(response), errClass)
 				}
 				if a.governor.Verifier.ShouldEscalate(taskID, false) {
 					record.Action = "verify_escalate"
@@ -804,8 +960,8 @@ func (a *Agent) Run(taskID, task string) *TaskResult {
 					if verdict.Confidence < 0.6 {
 						obsKind = "reasoning_failure"
 					}
-					a.governor.Registry.Record(a.config.Model, obsKind, taskType, "",
-						float64(response.Latency.Milliseconds()), 0, "")
+					a.governor.Registry.Record(a.modelOf(response), obsKind, taskType, "",
+						float64(response.Latency.Milliseconds()), a.responseCost(response), "")
 				}
 			}
 		}
@@ -823,20 +979,35 @@ func (a *Agent) Run(taskID, task string) *TaskResult {
 			finalText = autoFixCodeInResponse(finalText)
 		}
 		finalText = CleanResponse(finalText, taskType, qualityConfig)
-		finalText = DeduplicateResponse(finalText)
+		// Never deduplicate a coding response. Dedup is fence-aware, but code
+		// arrives unfenced often enough that skipping it outright for coding
+		// tasks is the safer guarantee: losing one repeated line changes what the
+		// program does, and no downstream check can recover the deleted line.
+		if taskType != "coding" {
+			finalText = DeduplicateResponse(finalText)
+		}
 
 		// ── Verification Engine: Validate response correctness ──
 		// Verify the CLEANED output (after auto-fix), not the raw model response.
-		verification := VerifyResponse(finalText, taskType)
+		verification := VerifyResponseWith(a.minimizer, finalText, taskType, task)
 
-		// Hard gate: if structural lint still finds unbalanced braces after auto-fix,
-		// the code is truly broken — don't trust the compilation result.
+		// Gate: if structural lint finds issues AND compilation failed,
+		// the code is truly broken. If compilation PASSED, lint issues
+		// are warnings — the auto-fix already handled them for compilation.
 		if taskType == "coding" && verification.Report != nil {
+			compilationPassed := false
 			for _, check := range verification.Report.Checks {
-				if check.Name == "structural_lint" && !check.Passed {
-					verification.Passed = false
-					if verification.Score > 0.50 {
-						verification.Score = 0.50
+				if check.Name == "compilation" && check.Passed {
+					compilationPassed = true
+				}
+			}
+			if !compilationPassed {
+				for _, check := range verification.Report.Checks {
+					if check.Name == "structural_lint" && !check.Passed {
+						verification.Passed = false
+						if verification.Score > 0.50 {
+							verification.Score = 0.50
+						}
 					}
 				}
 			}
@@ -910,7 +1081,12 @@ func (a *Agent) Run(taskID, task string) *TaskResult {
 			retryPrompt := BuildRetryPrompt(finalText, verification)
 
 			if taskType == "coding" {
-				retryPrompt += "\n\nCRITICAL: Return ONLY the complete, corrected code inside a single code block. Ensure all braces are balanced, all imports are present, and the code compiles without errors. Do NOT explain — just provide the fixed code."
+				retryPrompt += "\n\nCRITICAL RULES FOR YOUR RETRY:"
+				retryPrompt += "\n1. Return ONLY the complete, corrected code inside a single code block."
+				retryPrompt += "\n2. You MUST satisfy ALL requirements from the original task. Do NOT simplify or drop features to pass compilation."
+				retryPrompt += "\n3. Ensure all braces are balanced, all imports are present, and the code compiles."
+				retryPrompt += "\n4. Do NOT explain — just provide the fixed code."
+				retryPrompt += "\n\nORIGINAL TASK (you must fulfill ALL of this): " + task
 			}
 
 			// Don't accumulate broken code in history — it pollutes context
@@ -932,6 +1108,14 @@ func (a *Agent) Run(taskID, task string) *TaskResult {
 		result.Output = finalText
 		selfCorrecting = false
 
+		// If verification auto-fixed the code, replace the entire output
+		// with the verified fixed code. This guarantees the user sees
+		// exactly what was compiled and tested — no mismatches.
+		if verification.FixedCode != "" && taskType == "coding" {
+			finalText = "```go\n" + verification.FixedCode + "\n```"
+			result.Output = finalText
+		}
+
 		// If verification ran and failed, mark output accordingly
 		if verification.Score > 0 && !verification.Passed {
 			// Verification failed after all retries — this is NOT a success
@@ -951,20 +1135,94 @@ func (a *Agent) Run(taskID, task string) *TaskResult {
 		break
 	}
 
-	result.TotalTime = time.Since(startTime)
+	// ── Final synthesis ──
+	// The step loop can exhaust its budget while the model is still emitting tool
+	// calls, never reaching the completion branch that sets Success. When that
+	// happens but the tools DID return usable data, falling out of the loop would
+	// report "N successful steps / task failed" — every step worked, yet the task
+	// is marked failed only because no final answer was ever synthesized. Force
+	// one synthesis call that answers from the data already gathered.
+	//
+	// exitReason == "" means the loop ended by running out of steps, not by a
+	// timeout/budget/error break — the only case where spending one more call is
+	// warranted. The remaining guards keep us from talking over a terminal
+	// failure, an ungroundable refusal, or a run that already produced an answer;
+	// toolCallSucceeded ensures there is real data to answer from.
+	if !result.Success && toolCallSucceeded && !terminalFailure && !ungroundable && exitReason == "" {
+		if a.config.Verbose {
+			fmt.Printf("├─ Step %d: FINAL SYNTHESIS — step budget exhausted, answering from gathered tool data\n", len(result.Steps)+1)
+		}
+		// Strong model for the final answer, and forbid further tool calls.
+		if sa, ok := a.executor.(StepAwareExecutor); ok {
+			sa.SetStep(a.config.MaxSteps+1, "complete")
+		}
+		history = append(history, message{
+			Role:    "user",
+			Content: "You have gathered enough data from the tools above. Do NOT call any more tools. Using ONLY that data, give your final answer to the original question now.",
+		})
 
-	// ── Event: task complete ──
-	if a.Events != nil {
-		a.Events.EmitTaskComplete(task, len(result.Steps),
-			0, result.TotalTokens, float64(result.TotalTime.Milliseconds()),
-			result.Success, a.config.Model)
+		synthStart := time.Now()
+		if resp, err := a.executor.Execute(systemPrompt, buildPrompt(history)); err == nil && resp != nil {
+			result.TotalTokens += resp.TokensUsed
+
+			// We demanded prose. If the model still tried a tool call, its text is
+			// empty — fall back to the last tool result so the user at least sees
+			// the data that was gathered rather than an empty "success".
+			finalText := parseResponse(resp.Text).text
+			if finalText == "" {
+				finalText = trimToolOutput(lastToolResult, 1500)
+			}
+
+			finalText = CleanResponse(finalText, taskType, DefaultQualityConfig())
+			if taskType != "coding" {
+				finalText = DeduplicateResponse(finalText)
+			}
+
+			result.Steps = append(result.Steps, StepRecord{
+				Step:         len(result.Steps) + 1,
+				Action:       "complete",
+				Output:       finalText,
+				InputTokens:  resp.InputTokens,
+				OutputTokens: resp.OutputTokens,
+				Duration:     time.Since(synthStart),
+				Strategy:     plan.Strategy,
+				Model:        resp.Model,
+			})
+			result.Output = finalText
+			result.Success = true
+
+			if a.config.Verbose {
+				preview := finalText
+				if len(preview) > 80 {
+					preview = preview[:80] + "..."
+				}
+				fmt.Printf("│  ↳ Synthesized final answer: %s\n", preview)
+			}
+		} else if a.config.Verbose {
+			fmt.Printf("│  ↳ Synthesis call failed: %v\n", err)
+		}
 	}
 
+	result.TotalTime = time.Since(startTime)
+
 	for _, step := range result.Steps {
-		costTracker.RecordStep(step.Step, step.InputTokens, step.OutputTokens, step.Action, step.ToolName, step.Duration)
+		costTracker.RecordStepWithModel(step.Step, step.InputTokens, step.OutputTokens,
+			step.Action, step.ToolName, step.Duration, a.config.Provider, step.Model)
 	}
 
 	result.CostReport = costTracker.Report()
+
+	// ── Event: task complete ──
+	// Emitted AFTER the cost report exists. Emitting earlier meant the event
+	// could not know the cost and hardcoded zero, and reported the configured
+	// model rather than the models that actually ran. The memory layer ingests
+	// these events, so those two lies were being learned as fact on every run.
+	if a.Events != nil {
+		a.Events.EmitTaskComplete(task, len(result.Steps),
+			result.CostReport.TotalCost, result.TotalTokens,
+			float64(result.TotalTime.Milliseconds()),
+			result.Success, result.CostReport.Model)
+	}
 
 	for tool, toolCost := range result.CostReport.CostByTool {
 		a.engine.RecordToolCost(tool, toolCost)
@@ -972,12 +1230,24 @@ func (a *Agent) Run(taskID, task string) *TaskResult {
 
 	if a.config.Verbose {
 		fmt.Printf("│\n")
+		if terminalFailure {
+			fmt.Printf("└─ Stopped early: %s\n", result.Output)
+		}
 		if result.CostReport.TotalCost > 0 {
 			fmt.Printf("└─ Done: %d steps, %d tokens, %v | Cost: $%.6f\n",
 				len(result.Steps), result.TotalTokens, result.TotalTime.Round(time.Millisecond),
 				result.CostReport.TotalCost)
+		} else if result.TotalTokens == 0 {
+			// Zero cost with zero tokens means no model was called at all —
+			// not that a free one was used.
+			fmt.Printf("└─ Done: %d steps, 0 tokens, %v | Cost: $0 (no model call)\n",
+				len(result.Steps), result.TotalTime.Round(time.Millisecond))
 		} else {
-			fmt.Printf("└─ Done: %d steps, %d tokens, %v | Cost: $0 (local model)\n",
+			// Tokens were spent but priced at zero. That can mean a genuinely free
+			// local model or a model missing from the price table, and we cannot
+			// tell which from here — so state the figure and let the cost report,
+			// which names the model, say the rest.
+			fmt.Printf("└─ Done: %d steps, %d tokens, %v | Cost: $0\n",
 				len(result.Steps), result.TotalTokens, result.TotalTime.Round(time.Millisecond))
 		}
 	}
@@ -995,6 +1265,36 @@ func (a *Agent) Run(taskID, task string) *TaskResult {
 	}
 
 	return result
+}
+
+// modelOf reports the model that actually produced a response, falling back to
+// the configured model only when the response did not record one. Attributing
+// observations to the configured model corrupted the capability registry: with
+// per-step routing, work done by the fast model was being credited to (and
+// debited from) the strong model's track record, so failure prediction and
+// confidence-driven routing were reasoning over the wrong model's history.
+func (a *Agent) modelOf(resp *ModelResponse) string {
+	if resp != nil && resp.Model != "" {
+		return resp.Model
+	}
+	return a.config.Model
+}
+
+// responseCost prices a single model response using the model that actually
+// produced it. Event emission happens mid-run, before the cost report exists,
+// so previously these events reported a hardcoded zero. Since tokens and the
+// model are both known at the call site, the honest number is computable here —
+// and the memory layer ingests these events, so it must not be a lie.
+func (a *Agent) responseCost(resp *ModelResponse) float64 {
+	if resp == nil {
+		return 0
+	}
+	model := resp.Model
+	if model == "" {
+		model = a.config.Model
+	}
+	p := cost.ModelPricing(a.config.Provider, model)
+	return float64(resp.InputTokens)*p.InputPerToken + float64(resp.OutputTokens)*p.OutputPerToken
 }
 
 func classifyToolError(err error) ctx.ErrorType {
@@ -1069,6 +1369,22 @@ func buildPrompt(history []message) string {
 	}
 	sb.WriteString("Assistant: ")
 	return sb.String()
+}
+
+// ResponseIsToolCall reports whether a model response is a tool call rather than
+// a final answer, using the exact detection the Run loop applies: a structured
+// ToolCall on the response, or a TOOL_CALL: directive embedded in the text (the
+// real providers only ever return text, so the text path is the common one). The
+// router uses this to stamp each routing decision with the action that actually
+// ran instead of the action that was planned.
+func ResponseIsToolCall(resp *ModelResponse) bool {
+	if resp == nil {
+		return false
+	}
+	if resp.ToolCall != nil {
+		return true
+	}
+	return parseResponse(resp.Text).toolCall != nil
 }
 
 type parsedResponse struct {

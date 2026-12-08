@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -165,9 +166,9 @@ func stripBoilerplate(text string) string {
 		"Great question! ",
 		"Great question, ",
 		"That's a great question! ",
+		"I'd be happy to ",
 		"I'd be happy to help! ",
 		"I'd be happy to help. ",
-		"I'd be happy to ",
 		"I would be happy to ",
 		"Let me help you with that. ",
 		"Let me help you with that! ",
@@ -180,7 +181,14 @@ func stripBoilerplate(text string) string {
 	}
 
 	trimmed := text
-	for _, prefix := range boilerplateStarts {
+	// Check longer prefixes before their shorter substrings, so that
+	// "I'd be happy to help! " matches before "I'd be happy to ".
+	sortedStarts := make([]string, len(boilerplateStarts))
+	copy(sortedStarts, boilerplateStarts)
+	sort.Slice(sortedStarts, func(i, j int) bool {
+		return len(sortedStarts[i]) > len(sortedStarts[j])
+	})
+	for _, prefix := range sortedStarts {
 		if strings.HasPrefix(trimmed, prefix) {
 			trimmed = trimmed[len(prefix):]
 			// Capitalize the first letter of the remaining text
@@ -332,12 +340,32 @@ RESPONSE QUALITY RULES:
 - If the solution is 5 lines, don't write 50.
 
 CRITICAL GO SYNTAX RULES:
-- ALWAYS include proper error handling: if err != nil { return ..., err }
-- NEVER leave a closing brace } on its own after an assignment line.
+- ALWAYS write error handling as a complete if block immediately after the call:
+    result, err := someFunction()
+    if err != nil {
+        return nil, err
+    }
+  NEVER write the assignment and closing brace without the if statement.
 - ALL braces must be balanced — count them before responding.
 - Do NOT put test code (import "testing") in the same code block as the main code.
 - If the user asks for tests, put them in a SEPARATE code block labeled "// main_test.go".
-- The main code block should be self-contained and compilable on its own.`
+- The main code block should be self-contained and compilable on its own.
+- Do NOT include func main() unless specifically asked. Write only the requested function.
+- When reading files line by line, use this exact pattern:
+    for {
+        record, err := reader.Read()
+        if err == io.EOF {
+            break
+        }
+        if err != nil {
+            return nil, err
+        }
+        // process record
+    }
+- IMPORTANT: check for empty file AFTER the loop, not inside it:
+    if len(records) == 0 {
+        return nil, errors.New("file is empty")
+    }`
 
 	case "ranking":
 		directive = `
@@ -378,14 +406,40 @@ RESPONSE QUALITY RULES:
 	return basePrompt + directive
 }
 
-// DeduplicateResponse removes lines that are substantially repeated.
+// DeduplicateResponse removes prose lines that are substantially repeated.
+//
+// It MUST NOT touch code. Repetition is meaningful in a program: `return false`,
+// `return nil`, `continue`, `break` and `return err` are supposed to appear many
+// times, and deleting the second occurrence silently changes what the program
+// does. This function previously ran over whole responses and did exactly that —
+// a correct primality check lost the `return false` inside its loop, leaving
+// `if n%i == 0 { }`, so the function reported every number as prime. ARK then
+// verified the code it had just broken, failed it, retried, and broke the retry
+// the same way, which no amount of self-correction could escape.
+//
+// Content inside fenced code blocks is therefore passed through untouched.
 func DeduplicateResponse(text string) string {
 	lines := strings.Split(text, "\n")
 	seen := make(map[string]bool)
 	var result []string
+	inCodeFence := false
 
 	for _, line := range lines {
-		normalized := strings.ToLower(strings.TrimSpace(line))
+		trimmedRaw := strings.TrimSpace(line)
+
+		// Fence delimiters toggle code mode and are always kept.
+		if strings.HasPrefix(trimmedRaw, "```") {
+			inCodeFence = !inCodeFence
+			result = append(result, line)
+			continue
+		}
+		// Inside a code block, every line is preserved exactly as written.
+		if inCodeFence {
+			result = append(result, line)
+			continue
+		}
+
+		normalized := strings.ToLower(trimmedRaw)
 		// Skip empty lines dedup (keep formatting)
 		if normalized == "" {
 			result = append(result, line)
@@ -491,46 +545,252 @@ func stripTestInstructions(prompt string) string {
 	return strings.Join(kept, "\n")
 }
 
+// AutoFixGoCode fixes common model errors in Go code.
+// This runs BEFORE compilation so the verification engine sees correct code.
+// Also runs on the output so the user sees correct code.
+//
+// Known patterns:
+//  1. Orphan brace after err assignment: `val, err := fn()\n}`
+//  2. Orphan brace with comments between: `val, err := fn()\n// comment\n}`
+//  3. Naked indented return/statement after err assignment
+//  4. Missing if-err in main() pattern
 func AutoFixGoCode(code string) string {
+	// Run multiple passes — each pass may reveal new fixable patterns
+	for pass := 0; pass < 3; pass++ {
+		prev := code
+		code = autoFixPass(code)
+		if code == prev {
+			break // no more changes
+		}
+	}
+	return code
+}
+
+func autoFixPass(code string) string {
 	lines := strings.Split(code, "\n")
 	var fixed []string
 
 	for i := 0; i < len(lines); i++ {
 		trimmed := strings.TrimSpace(lines[i])
 
-		if i > 0 && trimmed == "}" {
-			prevTrimmed := strings.TrimSpace(lines[i-1])
-			if strings.Contains(prevTrimmed, ", err :=") || strings.Contains(prevTrimmed, ", err =") {
-				// Detect indentation from the assignment line
-				indent := getIndent(lines[i-1])
-				fixed = append(fixed, indent+"if err != nil {")
-				fixed = append(fixed, indent+indentUnit(indent)+"return nil, err")
-				fixed = append(fixed, indent+"}")
+		// ── Pattern 1: Orphan brace directly after err assignment ──
+		if trimmed == "}" && i > 0 {
+			errLine := findErrAssignmentAbove(lines, i-1)
+			if errLine >= 0 {
+				eIndent := getIndent(lines[errLine])
+				fixed = append(fixed, eIndent+"if err != nil {")
+				fixed = append(fixed, eIndent+indentUnit(eIndent)+"return nil, err")
+				fixed = append(fixed, eIndent+"}")
 				continue
 			}
 		}
 
-		if strings.Contains(trimmed, "return") && strings.Contains(trimmed, "err") &&
-			!strings.HasPrefix(trimmed, "if ") && !strings.HasPrefix(trimmed, "//") {
-			if i > 0 {
-				prevTrimmed := strings.TrimSpace(lines[i-1])
-				if prevTrimmed == "}" && i >= 2 {
-					prevPrev := strings.TrimSpace(lines[i-2])
-					if strings.Contains(prevPrev, "io.EOF") || strings.Contains(prevPrev, "break") {
-						indent := getIndent(lines[i])
-						fixed = append(fixed, indent+"if err != nil {")
-						fixed = append(fixed, indent+indentUnit(indent)+trimmed)
-						fixed = append(fixed, indent+"}")
+		// ── Master Pattern: Fix ALL broken error handling after EOF check ──
+		// Detects the closing brace of `if err == io.EOF { break }` and
+		// then consumes ALL broken lines (naked returns, orphan braces,
+		// duplicate if-err blocks) until the next valid statement.
+		// Replaces them with a single correct `if err != nil { return... }`.
+		if trimmed == "}" && i >= 2 {
+			isEOFClose := false
+			for k := i - 1; k >= 0 && k >= i-3; k-- {
+				lt := strings.TrimSpace(lines[k])
+				if strings.Contains(lt, "io.EOF") {
+					isEOFClose = true
+					break
+				}
+				if lt == "break" || lt == "continue" {
+					continue
+				}
+				break
+			}
+
+			if isEOFClose {
+				fixed = append(fixed, lines[i]) // keep EOF closing brace
+				indent := getIndent(lines[i])
+
+				// Scan forward: consume all broken error handling
+				j := i + 1
+				returnLine := ""
+
+				for j < len(lines) {
+					jt := strings.TrimSpace(lines[j])
+
+					// Skip blank lines
+					if jt == "" {
+						j++
 						continue
 					}
+					// Skip orphan closing braces
+					if jt == "}" {
+						j++
+						continue
+					}
+					// Consume broken if-err blocks entirely
+					if strings.HasPrefix(jt, "if err != nil") || strings.HasPrefix(jt, "if err !=nil") {
+						depth := 0
+						for j < len(lines) {
+							inner := strings.TrimSpace(lines[j])
+							for _, c := range inner {
+								if c == '{' {
+									depth++
+								}
+								if c == '}' {
+									depth--
+								}
+							}
+							if strings.HasPrefix(inner, "return") && strings.Contains(strings.ToLower(inner), "err") {
+								returnLine = inner
+							}
+							j++
+							if depth <= 0 && strings.Contains(inner, "}") {
+								break
+							}
+						}
+						continue
+					}
+					// Consume naked return statements
+					if strings.HasPrefix(jt, "return") && strings.Contains(strings.ToLower(jt), "err") {
+						returnLine = jt
+						j++
+						// Skip trailing orphan brace
+						if j < len(lines) && strings.TrimSpace(lines[j]) == "}" {
+							j++
+						}
+						continue
+					}
+					// Hit a real statement — stop consuming
+					break
 				}
+
+				// Emit correct error handling
+				if returnLine != "" {
+					fixed = append(fixed, indent+"if err != nil {")
+					fixed = append(fixed, indent+indentUnit(indent)+returnLine)
+					fixed = append(fixed, indent+"}")
+				}
+
+				i = j - 1 // loop will i++
+				continue
 			}
 		}
 
 		fixed = append(fixed, lines[i])
 	}
 
-	return strings.Join(fixed, "\n")
+	result := strings.Join(fixed, "\n")
+	result = cleanUnusedImports(result)
+	return result
+}
+
+func cleanUnusedImports(code string) string {
+	// Common imports the model declares but forgets to use
+	imports := map[string]string{
+		"errors":  "errors.",
+		"fmt":     "fmt.",
+		"strings": "strings.",
+		"strconv": "strconv.",
+		"log":     "log.",
+		"sort":    "sort.",
+		"bytes":   "bytes.",
+		"regexp":  "regexp.",
+	}
+
+	lines := strings.Split(code, "\n")
+	// Find the import block boundaries
+	inImport := false
+	importStart := -1
+	importEnd := -1
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "import (" {
+			inImport = true
+			importStart = i
+			continue
+		}
+		if inImport && trimmed == ")" {
+			importEnd = i
+			inImport = false
+			break
+		}
+	}
+
+	if importStart < 0 || importEnd < 0 {
+		return code
+	}
+
+	// Get the code body (everything after imports)
+	bodyStart := importEnd + 1
+	body := strings.Join(lines[bodyStart:], "\n")
+
+	// Check each import
+	var cleanedLines []string
+	cleanedLines = append(cleanedLines, lines[:importStart+1]...)
+	for i := importStart + 1; i < importEnd; i++ {
+		trimmed := strings.TrimSpace(lines[i])
+		trimmed = strings.Trim(trimmed, `"`)
+		// Check if this import is used in the body
+		keepImport := true
+		if usage, ok := imports[trimmed]; ok {
+			if !strings.Contains(body, usage) {
+				// Check for other usage patterns (e.g. errors in type assertion)
+				keepImport = false
+			}
+		}
+		if keepImport {
+			cleanedLines = append(cleanedLines, lines[i])
+		}
+	}
+	cleanedLines = append(cleanedLines, lines[importEnd:]...)
+
+	return strings.Join(cleanedLines, "\n")
+}
+
+// findErrAssignmentAbove scans backward from line idx, skipping comments
+// and blank lines, looking for a line containing `, err :=` or `, err =`.
+// Returns the line index if found within 3 lines, or -1.
+func findErrAssignmentAbove(lines []string, start int) int {
+	for j := start; j >= 0 && j >= start-3; j-- {
+		t := strings.TrimSpace(lines[j])
+		if t == "" || strings.HasPrefix(t, "//") {
+			continue // skip comments and blank lines
+		}
+		if strings.Contains(t, ", err :=") || strings.Contains(t, ", err =") {
+			return j
+		}
+		return -1 // hit a real non-err line, stop
+	}
+	return -1
+}
+
+// findNextBrace finds the next line that is just "}" within 3 lines.
+func findNextBrace(lines []string, start int) int {
+	for j := start; j < len(lines) && j <= start+3; j++ {
+		t := strings.TrimSpace(lines[j])
+		if t == "}" {
+			return j
+		}
+		if t == "" || strings.HasPrefix(t, "//") {
+			continue
+		}
+		// If we hit a real statement, check if the NEXT line after it is }
+		if j+1 < len(lines) && strings.TrimSpace(lines[j+1]) == "}" {
+			return j + 1
+		}
+		break
+	}
+	return -1
+}
+
+// isNakedErrReturn checks if a line is a return statement involving err
+// that is not inside an if block.
+func isNakedErrReturn(trimmed string) bool {
+	if !strings.HasPrefix(trimmed, "return") {
+		return false
+	}
+	if !strings.Contains(trimmed, "err") && !strings.Contains(trimmed, "Err") {
+		return false
+	}
+	return true
 }
 func getIndent(line string) string {
 	for i, c := range line {
@@ -560,28 +820,62 @@ func countLeadingTabs(s string) int {
 }
 
 func autoFixCodeInResponse(response string) string {
-	re := regexp.MustCompile("(?s)(```(?:go)?\\s*\n)(.*?)(```)")
-	return re.ReplaceAllStringFunc(response, func(match string) string {
-		parts := re.FindStringSubmatch(match)
-		if len(parts) != 4 {
-			return match
-		}
-		opener := parts[1] // ```go\n
-		code := parts[2]   // the code content
-		closer := parts[3] // ```
+	// Find code blocks by scanning line by line — more robust than regex
+	lines := strings.Split(response, "\n")
+	var result []string
+	inCodeBlock := false
+	var codeLines []string
+	opener := ""
 
-		// Detect language — only fix Go code
-		lang := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(opener), "```"))
-		if lang == "" {
-			lang = detectCodeLanguageFromContent(code)
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+
+		// Detect code block start
+		if !inCodeBlock && (trimmed == "```go" || trimmed == "```" || strings.HasPrefix(trimmed, "```go")) {
+			inCodeBlock = true
+			opener = line
+			codeLines = nil
+			result = append(result, line) // keep the opener
+			continue
 		}
 
-		if lang == "go" || lang == "" {
-			fixed := AutoFixGoCode(code)
-			return opener + fixed + closer
+		// Detect code block end
+		if inCodeBlock && trimmed == "```" {
+			inCodeBlock = false
+			// Apply auto-fix to the collected code
+			code := strings.Join(codeLines, "\n")
+
+			// Detect language
+			lang := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(opener), "```"))
+			if lang == "" {
+				lang = detectCodeLanguageFromContent(code)
+			}
+
+			if lang == "go" || lang == "" {
+				fixed := AutoFixGoCode(code)
+				// Replace code lines with fixed version
+				fixedLines := strings.Split(fixed, "\n")
+				result = append(result, fixedLines...)
+			} else {
+				result = append(result, codeLines...)
+			}
+			result = append(result, line) // keep the closer
+			continue
 		}
-		return match
-	})
+
+		if inCodeBlock {
+			codeLines = append(codeLines, line)
+		} else {
+			result = append(result, line)
+		}
+	}
+
+	// If we ended while still in a code block, flush remaining lines
+	if inCodeBlock {
+		result = append(result, codeLines...)
+	}
+
+	return strings.Join(result, "\n")
 }
 
 // detectCodeLanguageFromContent guesses language from code content.

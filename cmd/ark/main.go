@@ -446,6 +446,24 @@ func runDemo() {
 	runtime.RunDemo(mgr)
 }
 
+// credentialFor returns the secret currently configured for a provider, so a
+// proven-bad credential can be recorded by hash. The value is used only to
+// compute that hash — it is never stored or logged.
+func credentialFor(provider string) string {
+	switch provider {
+	case "github":
+		return os.Getenv("GITHUB_TOKEN")
+	case "openai":
+		return os.Getenv("OPENAI_API_KEY")
+	case "anthropic":
+		return os.Getenv("ANTHROPIC_API_KEY")
+	case "brave":
+		return os.Getenv("BRAVE_API_KEY")
+	default:
+		return ""
+	}
+}
+
 func runAgent(configPath, task string, allowWrite, dryRun bool) {
 	fmt.Printf(banner, version)
 
@@ -574,26 +592,64 @@ func runAgent(configPath, task string, allowWrite, dryRun bool) {
 		fmt.Printf("  Safety:   🔒 read-only (use --allow-write to enable writes)\n")
 	}
 
+	// Credentials proven bad on a previous run are remembered by hash, so a run
+	// with the same token refuses immediately instead of paying again for a call
+	// that cannot succeed. Blocks expire so a credential reinstated upstream is
+	// retried rather than shut out forever.
+	credBlocks := runtime.LoadCredentialBlocks("./ark-credential-blocks.json")
+	credBlocks.Prune(24 * time.Hour)
+
 	githubToken := os.Getenv("GITHUB_TOKEN")
+	githubBlocked := false
 	if githubToken != "" {
-		tools.RegisterGitHub(toolRouter, githubToken)
-		fmt.Printf("  GitHub:   ✅ connected (%d tools)\n", 7)
+		if blocked, advice := credBlocks.IsBlocked("github", githubToken); blocked {
+			githubBlocked = true
+			fmt.Printf("  GitHub:   ⛔ blocked (this credential failed previously)\n")
+			fmt.Printf("            %s\n", advice)
+		} else {
+			tools.RegisterGitHub(toolRouter, githubToken)
+			// "configured", not "authenticated": a non-empty token proves only
+			// that a credential was supplied, not that it works. Claiming
+			// connectivity we have not verified is a false signal — credentials
+			// are validated on the first real call, where a failure is terminal.
+			fmt.Printf("  GitHub:   ✅ configured (%d tools)\n", 7)
+		}
 	} else {
 		tools.RegisterGitHub(toolRouter, "")
 		fmt.Printf("  GitHub:   ⚠️  no GITHUB_TOKEN (read-only, 60 req/hr limit)\n")
 	}
-	// Register tool definitions with context manager for ranking
-	for _, t := range tools.GitHubToolDefs() {
-		mgr.RegisterTool(t.ID, t.Name, t.Desc, t.Schema)
+	// registerForRanking exposes a tool to the context engine's ranker — unless it
+	// is a write tool while writes are disabled. In read-only mode the router will
+	// reject any write call outright, so loading such a tool into context spends
+	// tokens to hand the model an option that can only fail. Excluding them is
+	// both a token saving and a safety property: the model is never offered a
+	// mutation it is not permitted to make.
+	skippedWriteTools := 0
+	registerForRanking := func(id, name, desc, schema string) {
+		if !allowWrite && toolRouter.IsWriteTool(name) {
+			skippedWriteTools++
+			return
+		}
+		mgr.RegisterTool(id, name, desc, schema)
+	}
+
+	// Register tool definitions with context manager for ranking. A blocked
+	// provider is not offered to the model at all: its calls are guaranteed to
+	// fail, so loading them would spend context tokens and a model call to reach
+	// a foregone conclusion.
+	if !githubBlocked {
+		for _, t := range tools.GitHubToolDefs() {
+			registerForRanking(t.ID, t.Name, t.Desc, t.Schema)
+		}
 	}
 
 	// ── Web Search Tools ──
 	braveKey := os.Getenv("BRAVE_API_KEY")
 	if braveKey != "" {
 		tools.RegisterWebSearch(toolRouter, braveKey)
-		fmt.Printf("  Search:   ✅ Brave Search connected\n")
+		fmt.Printf("  Search:   ✅ Brave Search configured\n")
 		for _, t := range tools.WebSearchToolDefs() {
-			mgr.RegisterTool(t.ID, t.Name, t.Desc, t.Schema)
+			registerForRanking(t.ID, t.Name, t.Desc, t.Schema)
 		}
 	} else {
 		fmt.Printf("  Search:   ⚠️  no BRAVE_API_KEY (web search disabled)\n")
@@ -602,7 +658,7 @@ func runAgent(configPath, task string, allowWrite, dryRun bool) {
 	// ── File System Tools ──
 	tools.RegisterFileSystem(toolRouter)
 	for _, t := range tools.FileSystemToolDefs() {
-		mgr.RegisterTool(t.ID, t.Name, t.Desc, t.Schema)
+		registerForRanking(t.ID, t.Name, t.Desc, t.Schema)
 	}
 	if allowWrite {
 		fmt.Printf("  Files:    ✅ file system tools (read + write enabled)\n")
@@ -639,14 +695,19 @@ func runAgent(configPath, task string, allowWrite, dryRun bool) {
 		}
 
 		def := tools.CustomToolDef(tool.Name, tool.Description, tool.Params)
-		mgr.RegisterTool(def.ID, def.Name, def.Desc, def.Schema)
+		registerForRanking(def.ID, def.Name, def.Desc, def.Schema)
 		customCount++
 	}
 	if customCount > 0 {
 		fmt.Printf("  Custom:   ✅ %d custom HTTP tool(s) registered\n", customCount)
 	}
 
-	fmt.Printf("  Tools:    %d registered\n", toolRouter.ToolCount())
+	if skippedWriteTools > 0 {
+		fmt.Printf("  Tools:    %d registered (%d write tools withheld — read-only mode)\n",
+			toolRouter.ToolCount(), skippedWriteTools)
+	} else {
+		fmt.Printf("  Tools:    %d registered\n", toolRouter.ToolCount())
+	}
 
 	// ── Model Router ──
 	// Wraps provider(s) to route each step to the optimal model.
@@ -689,6 +750,11 @@ func runAgent(configPath, task string, allowWrite, dryRun bool) {
 
 	agentConfig := runtime.DefaultAgentConfig()
 	agentConfig.Verbose = cfg.Tracing.Enabled
+	// A blocked integration means ARK removed a capability it would otherwise
+	// have offered. The runtime needs to know, so it can refuse questions that
+	// depended on that integration instead of answering them from the model's
+	// own recollection and presenting the result as real data.
+	agentConfig.CapabilitiesWithheld = githubBlocked
 	agentConfig.Provider = cfg.Model.Provider
 	agentConfig.Model = cfg.Model.Name
 	if cfg.Context.MaxSteps > 0 {
@@ -768,6 +834,18 @@ func runAgent(configPath, task string, allowWrite, dryRun bool) {
 	fmt.Println(strings.Repeat("─", 60))
 
 	result := agent.Run("ark-run", task)
+
+	// A failure the runtime proved unrecoverable is recorded against the exact
+	// credential that caused it, so the next run stops before spending anything.
+	if tf := result.TerminalFailure; tf != nil && tf.Provider != "" {
+		if secret := credentialFor(tf.Provider); secret != "" {
+			if err := credBlocks.Block(tf.Provider, secret, tf.Advice); err == nil {
+				fmt.Printf("\n  🔒 Recorded credential block for %s — future runs will stop immediately\n", tf.Provider)
+				fmt.Printf("     until the credential is corrected (the block is keyed by hash, so\n")
+				fmt.Printf("     supplying a working credential clears it automatically).\n")
+			}
+		}
+	}
 
 	if cfg.Tracing.Enabled {
 		fmt.Println()

@@ -135,8 +135,14 @@ func (r *Registry) Record(obs Observation) {
 		p.TotalFailure++
 	}
 
-	if p.TotalCalls > 0 {
-		p.SuccessRate = float64(p.TotalSuccess) / float64(p.TotalCalls)
+	// Success rate is computed over SCORED calls (successes + failures), not over
+	// TotalCalls. Some observations are deliberately recorded without a verdict —
+	// an environment_blocked call, for example, where the model behaved correctly
+	// and only a credential was invalid. Dividing by TotalCalls would let those
+	// unscored calls silently deflate a model's success rate, penalizing it for
+	// something that was not its fault.
+	if scored := p.TotalSuccess + p.TotalFailure; scored > 0 {
+		p.SuccessRate = float64(p.TotalSuccess) / float64(scored)
 	}
 
 	// Update latency (exponential moving average)
@@ -178,9 +184,13 @@ func (r *Registry) Record(obs Observation) {
 	// Track hallucinations
 	if obs.Kind == ObsHallucination {
 		p.HallucinationCount++
-		if p.TotalCalls > 0 {
-			p.HallucinationRate = float64(p.HallucinationCount) / float64(p.TotalCalls)
-		}
+	}
+	// Recomputed on EVERY observation, not only when a hallucination occurs.
+	// Updating it only inside the branch above froze the rate at whatever the
+	// call count happened to be during the last hallucination, so it drifted
+	// further from the truth with every clean call that followed.
+	if scored := p.TotalSuccess + p.TotalFailure; scored > 0 {
+		p.HallucinationRate = float64(p.HallucinationCount) / float64(scored)
 	}
 }
 
@@ -397,14 +407,24 @@ func (r *Registry) FormatReport() string {
 
 	for name, p := range r.profiles {
 		result += fmt.Sprintf("\n  ┌─ %s\n", name)
-		result += fmt.Sprintf("  │  Calls: %d (✓ %d  ✗ %d) — %.0f%% success\n",
-			p.TotalCalls, p.TotalSuccess, p.TotalFailure, p.SuccessRate*100)
+		// Denominators are shown explicitly: a rate without its basis is not a
+		// verifiable claim. Unscored calls (e.g. environment-blocked) are counted
+		// and displayed, but excluded from the success rate.
+		scored := p.TotalSuccess + p.TotalFailure
+		unscored := p.TotalCalls - scored
+		if unscored > 0 {
+			result += fmt.Sprintf("  │  Calls: %d (✓ %d  ✗ %d, %d unscored) — %.0f%% success of %d scored\n",
+				p.TotalCalls, p.TotalSuccess, p.TotalFailure, unscored, p.SuccessRate*100, scored)
+		} else {
+			result += fmt.Sprintf("  │  Calls: %d (✓ %d  ✗ %d) — %.0f%% success of %d scored\n",
+				p.TotalCalls, p.TotalSuccess, p.TotalFailure, p.SuccessRate*100, scored)
+		}
 		result += fmt.Sprintf("  │  Scores: tool=%.2f  reasoning=%.2f  follow=%.2f\n",
 			p.ToolCallScore, p.ReasoningScore, p.FollowScore)
 
 		if p.HallucinationCount > 0 {
-			result += fmt.Sprintf("  │  ⚠️  Hallucinations: %d (%.1f%% rate)\n",
-				p.HallucinationCount, p.HallucinationRate*100)
+			result += fmt.Sprintf("  │  ⚠️  Hallucinations: %d of %d scored (%.1f%%)\n",
+				p.HallucinationCount, p.TotalSuccess+p.TotalFailure, p.HallucinationRate*100)
 		}
 
 		if p.AvgLatencyMs > 0 {

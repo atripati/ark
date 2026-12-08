@@ -13,7 +13,8 @@ import (
 type mockModel struct {
 	name      string
 	calls     int
-	failUntil int // failed  the first N calls
+	failUntil int  // failed  the first N calls
+	toolCall  bool // when true, respond with a TOOL_CALL directive instead of prose
 }
 
 func (m *mockModel) Execute(context, task string) (*runtime.ModelResponse, error) {
@@ -21,8 +22,12 @@ func (m *mockModel) Execute(context, task string) (*runtime.ModelResponse, error
 	if m.calls <= m.failUntil {
 		return nil, fmt.Errorf("mock/%s: simulated failure", m.name)
 	}
+	text := fmt.Sprintf("[%s] response to: %s", m.name, task[:min(len(task), 30)])
+	if m.toolCall {
+		text = "TOOL_CALL: mock_tool({})"
+	}
 	return &runtime.ModelResponse{
-		Text:         fmt.Sprintf("[%s] response to: %s", m.name, task[:min(len(task), 30)]),
+		Text:         text,
 		TokensUsed:   50,
 		InputTokens:  30,
 		OutputTokens: 20,
@@ -231,7 +236,10 @@ func TestPerformanceTracking(t *testing.T) {
 //this is for decision logging tests
 
 func TestDecisionLogging(t *testing.T) {
-	fast := &mockModel{name: "gpt-4o-mini"}
+	// The decision's StepType is stamped with the action the model actually took,
+	// not the planned type — so the fast model must emit a real tool call for the
+	// tool_call step, and the strong model answers the complete step with prose.
+	fast := &mockModel{name: "gpt-4o-mini", toolCall: true}
 	strong := &mockModel{name: "gpt-4o"}
 
 	r := New(Config{
@@ -262,6 +270,35 @@ func TestDecisionLogging(t *testing.T) {
 
 	for _, d := range decisions {
 		t.Logf("Decision: step=%d type=%s model=%s reason=%s", d.Step, d.StepType, d.ModelUsed, d.Reason)
+	}
+}
+
+func TestDecisionStampsActualActionNotPlanned(t *testing.T) {
+	// A step planned as "complete" (strong tier) that the model actually answers
+	// with a tool call must be logged as tool_call, not the planned complete —
+	// the routing report reflects what ran, not what was intended.
+	fast := &mockModel{name: "gpt-4o-mini"}
+	strong := &mockModel{name: "gpt-4o", toolCall: true}
+
+	r := New(Config{
+		Strategy:    StrategyCostOptimized,
+		FastModel:   ModelSpec{Name: "gpt-4o-mini"},
+		StrongModel: ModelSpec{Name: "gpt-4o"},
+	}, fast, strong)
+
+	r.SetStep(1, "complete") // planned complete → strong tier
+	r.Execute("ctx", "please summarize the findings")
+
+	decisions := r.Decisions()
+	if len(decisions) != 1 {
+		t.Fatalf("expected 1 decision, got %d", len(decisions))
+	}
+	if decisions[0].StepType != StepToolCall {
+		t.Errorf("decision should be stamped tool_call (the model made a tool call), got %q", decisions[0].StepType)
+	}
+	// The reason still explains the routing rationale for the planned type.
+	if decisions[0].Reason == "" {
+		t.Error("decision should retain its routing reason")
 	}
 }
 
