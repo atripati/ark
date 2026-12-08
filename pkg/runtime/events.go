@@ -85,6 +85,31 @@ func (e *EventEmitter) EmitToolCall(tool, query string, success bool, durationMs
 	e.Emit(event)
 }
 
+// EmitEnvironmentFailure records a failure caused by the environment rather than
+// by the tool or the model — expired credentials, missing scope, an unregistered
+// tool. This is deliberately a separate event type from tool_call.
+//
+// The distinction matters for learning: emitting these as failed tool_call events
+// would teach the ranker and the memory layer that the tool is unreliable, when
+// in fact the tool is fine and a human needs to fix a credential. Environment
+// failures must not pollute tool-capability statistics.
+//
+// retryable is always false here by construction: these are the failures that
+// cannot be resolved by trying again.
+func (e *EventEmitter) EmitEnvironmentFailure(tool, kind, advice, rawError string) {
+	event := map[string]interface{}{
+		"event":     "environment_failure",
+		"tool":      tool,
+		"kind":      kind, // e.g. "terminal"
+		"retryable": false,
+		"advice":    advice,
+	}
+	if rawError != "" {
+		event["error"] = rawError
+	}
+	e.Emit(event)
+}
+
 // EmitStepComplete records a completed execution step.
 func (e *EventEmitter) EmitStepComplete(task string, step int, model, action string, tokens int, cost float64) {
 	e.Emit(map[string]interface{}{

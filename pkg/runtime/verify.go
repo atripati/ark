@@ -11,26 +11,37 @@ import (
 )
 
 type VerificationResult struct {
-	Passed     bool            `json:"passed"`
-	Score      float64         `json:"score"`
-	Level      string          `json:"level"` // "tested", "executed", "compiled", "structural", "heuristic"
-	Issues     []string        `json:"issues"`
-	Suggestion string          `json:"suggestion"`
-	CodeResult *CodeExecResult `json:"code_result,omitempty"`
-	Report     *VerifyReport   `json:"report,omitempty"`
+	Passed       bool            `json:"passed"`
+	Score        float64         `json:"score"`
+	Level        string          `json:"level"`
+	Issues       []string        `json:"issues"`
+	Suggestion   string          `json:"suggestion"`
+	CodeResult   *CodeExecResult `json:"code_result,omitempty"`
+	Report       *VerifyReport   `json:"report,omitempty"`
+	FixedCode    string          `json:"fixed_code,omitempty"`   // auto-fixed code for output
+	Minimization *MinimizeResult `json:"minimization,omitempty"` // verified minimization outcome
 }
 
+// Note: the minimizer is NOT held in package-level state. It was, and that made
+// it process-global: two agents in the same process shared one minimizer, so
+// enabling it on one silently changed the behaviour of the other. Harmless in a
+// one-shot CLI, wrong in anything serving concurrent requests. It now travels
+// with the agent that owns it and is passed explicitly through verification.
+
 type CodeExecResult struct {
-	Language    string        `json:"language"`
-	Compiled    bool          `json:"compiled"`
-	Ran         bool          `json:"ran"`
-	TestsPassed bool          `json:"tests_passed"`
-	TestOutput  string        `json:"test_output"`
-	Linted      bool          `json:"linted"`
-	LintIssues  []string      `json:"lint_issues"`
-	Output      string        `json:"output"`
-	Error       string        `json:"error"`
-	Duration    time.Duration `json:"duration"`
+	Language    string `json:"language"`
+	Compiled    bool   `json:"compiled"`
+	Ran         bool   `json:"ran"`
+	TestsPassed bool   `json:"tests_passed"`
+	// TestsAsserted reports whether those tests checked behaviour, as opposed to
+	// merely calling the code. Only asserted tests justify a "tested" verdict.
+	TestsAsserted bool          `json:"tests_asserted"`
+	TestOutput    string        `json:"test_output"`
+	Linted        bool          `json:"linted"`
+	LintIssues    []string      `json:"lint_issues"`
+	Output        string        `json:"output"`
+	Error         string        `json:"error"`
+	Duration      time.Duration `json:"duration"`
 }
 
 // VerifyReport is the transparency layer — shows exactly what was checked.
@@ -45,10 +56,23 @@ type VerifyCheck struct {
 	Detail string `json:"detail"`
 }
 
-func VerifyResponse(response string, taskType string) VerificationResult {
+// VerifyResponse verifies a response without minimization.
+func VerifyResponse(response string, taskType string, originalTask ...string) VerificationResult {
+	return VerifyResponseWith(nil, response, taskType, originalTask...)
+}
+
+// VerifyResponseWith verifies a response, optionally minimizing verified code
+// using the supplied Minimizer. A nil minimizer skips minimization entirely.
+// The minimizer is a parameter rather than package state so that concurrent
+// agents cannot affect one another.
+func VerifyResponseWith(minimizer Minimizer, response string, taskType string, originalTask ...string) VerificationResult {
+	task := ""
+	if len(originalTask) > 0 {
+		task = originalTask[0]
+	}
 	switch taskType {
 	case "coding":
-		return verifyCodeResponse(response)
+		return verifyCodeResponse(minimizer, response, task)
 	case "ranking":
 		return verifyRankingResponse(response)
 	case "reasoning":
@@ -60,7 +84,10 @@ func VerifyResponse(response string, taskType string) VerificationResult {
 	}
 }
 
-func verifyCodeResponse(response string) VerificationResult {
+// verifyCodeResponse runs the full code pipeline. The minimizer is passed in
+// (and may be nil) rather than read from package state, so that agents running
+// concurrently in one process cannot alter each other's verification behaviour.
+func verifyCodeResponse(minimizer Minimizer, response string, originalTask string) VerificationResult {
 	result := VerificationResult{Level: "heuristic"}
 	report := &VerifyReport{}
 
@@ -92,11 +119,11 @@ func verifyCodeResponse(response string) VerificationResult {
 	}
 
 	// Phase 1.5: Auto-fix common model errors BEFORE any validation.
-	// This ensures lint, compile, and test all run on corrected code.
 	if best.Language == "go" || best.Language == "" || best.Language == "unknown" {
 		fixed := AutoFixGoCode(best.Code)
 		if fixed != best.Code {
 			best.Code = fixed
+			result.FixedCode = fixed // save for output replacement
 		}
 	}
 
@@ -117,12 +144,40 @@ func verifyCodeResponse(response string) VerificationResult {
 	result.CodeResult = execResult
 
 	if execResult != nil {
-		if execResult.TestsPassed {
+		if execResult.TestsPassed && !execResult.TestsAsserted {
+			// The generated test called the code and it did not panic. That is
+			// real evidence, but it is not evidence of correctness: a primality
+			// check with an empty loop body passes this and still calls every
+			// number prime. Report what was actually established.
+			result.Level = "smoke_tested"
+			result.Score = 0.9
+			report.Checks = append(report.Checks, VerifyCheck{"compilation", true, "compiled successfully"})
+			report.Checks = append(report.Checks, VerifyCheck{"execution", execResult.Ran, "ran without error"})
+			report.Checks = append(report.Checks, VerifyCheck{"tests", true,
+				"smoke test passed — callable without panic, but behaviour was not asserted"})
+		} else if execResult.TestsPassed {
 			result.Level = "tested"
 			result.Score = 1.0
 			report.Checks = append(report.Checks, VerifyCheck{"compilation", true, "compiled successfully"})
 			report.Checks = append(report.Checks, VerifyCheck{"execution", execResult.Ran, "ran without error"})
 			report.Checks = append(report.Checks, VerifyCheck{"tests", true, "auto-generated tests passed"})
+
+			// Phase 4.5: Verified minimization.
+			// The code is now PROVEN working (compiled + ran + tests passed), so a
+			// real test exists to protect behavior. Attempt to shrink it; adopt the
+			// smaller version only if it passes the identical harness. Safe by
+			// construction — never makes the delivered code worse. Skipped entirely
+			// when no minimizer is injected.
+			if minimizer != nil {
+				mr := verifiedMinimize(minimizer, best, execResult.TestOutput)
+				result.Minimization = &mr
+				if mr.Applied {
+					best.Code = mr.MinimizedCode
+					result.FixedCode = mr.MinimizedCode // deliver the smaller verified code
+					report.Checks = append(report.Checks, VerifyCheck{"minimization", true,
+						fmt.Sprintf("reduced %d→%d lines (%.0f%% smaller)", mr.OriginalLines, mr.FinalLines, mr.Reduction)})
+				}
+			}
 		} else if execResult.Compiled && execResult.Ran {
 			result.Level = "executed"
 			result.Score = 0.90
@@ -169,9 +224,116 @@ func verifyCodeResponse(response string) VerificationResult {
 		}
 	}
 
+	// Phase 5: Task fulfillment check — did the code actually do what was asked?
+	// This prevents the model from dropping requirements to pass compilation.
+	if originalTask != "" && result.Score >= 0.6 {
+		fulfillmentIssues := checkTaskFulfillment(originalTask, best.Code)
+		if len(fulfillmentIssues) > 0 {
+			fulfillmentPassed := false
+			report.Checks = append(report.Checks, VerifyCheck{"task_fulfillment", fulfillmentPassed,
+				fmt.Sprintf("%d requirements not met", len(fulfillmentIssues))})
+			result.Issues = append(result.Issues, fulfillmentIssues...)
+			// Drop score significantly — compiled but doesn't do what was asked
+			result.Score = 0.40
+			result.Suggestion = "Code compiles but does not fulfill the original task requirements. " +
+				strings.Join(fulfillmentIssues, "; ")
+		} else {
+			report.Checks = append(report.Checks, VerifyCheck{"task_fulfillment", true, "requirements met"})
+		}
+	}
+
+	// A structural defect means the code is very likely wrong even though it
+	// compiled and ran. Every check that survives in structuralLint is a precise
+	// indicator, not a heuristic — the guessy ones were removed earlier — so a hit
+	// here should not be reported as a pass.
+	//
+	// Compiling is a low bar. An empty guard body (`if n%i == 0 { }`) builds
+	// cleanly, runs cleanly and passes a smoke test, while making a primality
+	// check call every number prime. Without this, ARK detected that defect,
+	// printed a warning, and still reported success — detection with no
+	// consequence, which is barely better than not detecting it at all.
+	//
+	// Failing here routes the code into the existing self-correction loop, which
+	// retries with the stronger model and refuses to call it a success if the
+	// defect survives.
+	if len(lintIssues) > 0 && result.Score > 0.5 {
+		result.Score = 0.5
+		if result.Suggestion == "" {
+			result.Suggestion = "Code compiles but has a structural defect: " +
+				strings.Join(lintIssues, "; ")
+		}
+	}
+
 	result.Passed = result.Score >= 0.6
 	result.Report = report
 	return result
+}
+
+// checkTaskFulfillment verifies that generated code actually addresses
+// the requirements in the original task. Prevents the model from
+// dropping features to satisfy the compiler.
+func checkTaskFulfillment(task string, code string) []string {
+	var issues []string
+	t := strings.ToLower(task)
+	c := strings.ToLower(code)
+
+	// CSV-related requirements
+	if strings.Contains(t, "csv") {
+		if !strings.Contains(c, "encoding/csv") && !strings.Contains(c, "csv.") {
+			issues = append(issues, "task requires CSV handling but code does not import encoding/csv")
+		}
+	}
+
+	// Error handling requirements
+	if strings.Contains(t, "structured error") || strings.Contains(t, "custom error") {
+		if !strings.Contains(c, "type ") || !strings.Contains(c, "error()") {
+			// Check for struct with Error() method
+			hasErrorType := strings.Contains(c, "type ") && (strings.Contains(c, "error") || strings.Contains(c, "err"))
+			if !hasErrorType {
+				issues = append(issues, "task requires structured error type but code does not define one")
+			}
+		}
+	}
+
+	// Empty file handling
+	if strings.Contains(t, "empty file") || strings.Contains(t, "handle empty") {
+		if !strings.Contains(c, "empty") && !strings.Contains(c, "len(") && !strings.Contains(c, "size") &&
+			!strings.Contains(c, "stat") {
+			issues = append(issues, "task requires empty file handling but code does not check for it")
+		}
+	}
+
+	// Malformed row handling
+	if strings.Contains(t, "malformed") {
+		if !strings.Contains(c, "malform") && !strings.Contains(c, "parseerror") &&
+			!strings.Contains(c, "parse error") && !strings.Contains(c, "invalid") &&
+			!strings.Contains(c, "err != nil") {
+			issues = append(issues, "task requires malformed row handling but code does not handle parse errors")
+		}
+	}
+
+	// HTTP/web requirements
+	if strings.Contains(t, "http") || strings.Contains(t, "server") || strings.Contains(t, "endpoint") {
+		if !strings.Contains(c, "net/http") && !strings.Contains(c, "http.") {
+			issues = append(issues, "task requires HTTP handling but code does not import net/http")
+		}
+	}
+
+	// JSON requirements
+	if strings.Contains(t, "json") {
+		if !strings.Contains(c, "encoding/json") && !strings.Contains(c, "json.") {
+			issues = append(issues, "task requires JSON handling but code does not import encoding/json")
+		}
+	}
+
+	// Database requirements
+	if strings.Contains(t, "database") || strings.Contains(t, "sql") || strings.Contains(t, "sqlite") {
+		if !strings.Contains(c, "database/sql") && !strings.Contains(c, "sql.") {
+			issues = append(issues, "task requires database handling but code does not import database/sql")
+		}
+	}
+
+	return issues
 }
 
 // Phase 2: Structural Lint
@@ -204,21 +366,12 @@ func structuralLint(block CodeBlock) []string {
 		issues = append(issues, "code appears incomplete — ends with dangling operator")
 	}
 
-	// Detect orphan brace pattern: value, err := fn()\n}
-	// This is the #1 model error — the model writes ReadAll() then a stray }
-	// instead of if err != nil { return nil, err }
-	for i := 0; i < len(lines)-1; i++ {
-		trimmed := strings.TrimSpace(lines[i])
-		nextTrimmed := ""
-		if i+1 < len(lines) {
-			nextTrimmed = strings.TrimSpace(lines[i+1])
-		}
-		if (strings.Contains(trimmed, ":=") || strings.Contains(trimmed, "= ")) &&
-			!strings.HasSuffix(trimmed, "{") &&
-			nextTrimmed == "}" {
-			issues = append(issues, fmt.Sprintf("orphan closing brace after assignment on line %d — likely missing error check (if err != nil { ... })", i+2))
-		}
-	}
+	// Note: we do NOT emit an "orphan closing brace" heuristic here. It cannot
+	// reliably distinguish a genuine stray brace from the normal closing brace of
+	// an if/for block, so it produced false positives on correct code. A real
+	// orphan brace manifests as either an unbalanced brace count (caught above) or
+	// a compile error (caught by the compiler in Phase 4) — both are ground truth.
+	// The auto-fix pipeline still repairs genuinely broken code before compilation.
 
 	// Placeholder content
 	if strings.Contains(code, "// TODO") || strings.Contains(code, "// FIXME") ||
@@ -227,9 +380,37 @@ func structuralLint(block CodeBlock) []string {
 		issues = append(issues, "contains placeholder code — implementation incomplete")
 	}
 
+	// Empty control-flow body: a condition that guards nothing. This is what a
+	// dropped `return` looks like — `if n%i == 0 { }` inside a primality check
+	// leaves the loop doing nothing and the function calls every number prime.
+	//
+	// Unlike the orphan-brace heuristic that was removed earlier, this is not a
+	// guess: the block is genuinely empty, and an empty guard in generated code
+	// is a defect rather than a style choice. It compiles cleanly, so the
+	// compiler cannot catch it and a smoke test will not either.
+	for i := 0; i < len(lines)-1; i++ {
+		cur := strings.TrimSpace(lines[i])
+		if !strings.HasSuffix(cur, "{") {
+			continue
+		}
+		isControl := strings.HasPrefix(cur, "if ") || strings.HasPrefix(cur, "for ") ||
+			strings.HasPrefix(cur, "} else if ") || strings.HasPrefix(cur, "} else {") ||
+			strings.HasPrefix(cur, "else ")
+		if !isControl {
+			continue
+		}
+		if strings.TrimSpace(lines[i+1]) == "}" {
+			issues = append(issues, fmt.Sprintf("empty block body on line %d — the condition guards nothing (missing return or statement?)", i+1))
+		}
+	}
+
 	// Language-specific
 	switch block.Language {
 	case "go":
+		// Note: a missing `package` declaration is NOT flagged — code snippets
+		// (a function or two without a package line) are valid input; the executor
+		// prepends `package main` before compiling. Flagging it here produced
+		// false positives on correct snippets.
 	case "python":
 		hasTab := strings.Contains(code, "\t")
 		hasSpace := false
@@ -412,6 +593,7 @@ func executeGoFull(code string) *CodeExecResult {
 	testResult := autoTestGo(fullCode, dir)
 	if testResult != nil {
 		result.TestsPassed = testResult.passed
+		result.TestsAsserted = testResult.asserted
 		result.TestOutput = testResult.output
 	}
 
@@ -500,6 +682,11 @@ func executeJavaScript(code string) *CodeExecResult {
 type testResult struct {
 	passed bool
 	output string
+	// asserted reports whether the generated test made any behavioural claim.
+	// A test that only calls a function proves it compiles, links and does not
+	// panic — it says nothing about whether the answer is right. Conflating the
+	// two let provably broken code be reported as fully verified.
+	asserted bool
 }
 
 // FuncSignature holds a parsed function signature.
@@ -553,9 +740,17 @@ func autoTestGo(code string, dir string) *testResult {
 	testCmd.Dir = dir
 	output, err := testCmd.CombinedOutput()
 
+	// Whether the generated suite asserted anything about behaviour. Tests built
+	// from an invented argument deliberately do not assert (a correct function
+	// may reject that argument); tests built against a constructed valid input
+	// do. The verdict downstream depends on which of the two ran.
+	src := testCode.String()
+	asserted := strings.Contains(src, "t.Error") || strings.Contains(src, "t.Fatal")
+
 	return &testResult{
-		passed: err == nil,
-		output: cleanCompilerError(string(output)),
+		passed:   err == nil,
+		output:   cleanCompilerError(string(output)),
+		asserted: asserted,
 	}
 }
 
@@ -588,6 +783,57 @@ func extractFuncSignatures(code string) []FuncSignature {
 		funcs = append(funcs, fn)
 	}
 	return funcs
+}
+
+// countReturns parses a Go return signature and reports how many values are
+// returned and whether the final one is an error. It handles the common forms:
+//
+//	""                        → (0, false)
+//	"int"                     → (1, false)
+//	"error"                   → (1, true)
+//	"(int, error)"            → (2, true)
+//	"(int, int, int, error)"  → (4, true)
+//	"([]string, error)"       → (2, true)
+func countReturns(returns string) (int, bool) {
+	r := strings.TrimSpace(returns)
+	if r == "" {
+		return 0, false
+	}
+	// Strip surrounding parentheses if present.
+	if strings.HasPrefix(r, "(") && strings.HasSuffix(r, ")") {
+		r = strings.TrimSpace(r[1 : len(r)-1])
+	}
+	if r == "" {
+		return 0, false
+	}
+	// Split on commas at depth zero (so map[k]v / func types don't over-split).
+	parts := splitTopLevel(r)
+	n := len(parts)
+	hasErr := n > 0 && strings.TrimSpace(parts[n-1]) == "error"
+	return n, hasErr
+}
+
+// splitTopLevel splits a comma-separated type list, ignoring commas nested
+// inside brackets/braces/parens (e.g. map[string]int, func(int, int)).
+func splitTopLevel(s string) []string {
+	var parts []string
+	depth := 0
+	start := 0
+	for i, c := range s {
+		switch c {
+		case '[', '{', '(':
+			depth++
+		case ']', '}', ')':
+			depth--
+		case ',':
+			if depth == 0 {
+				parts = append(parts, strings.TrimSpace(s[start:i]))
+				start = i + 1
+			}
+		}
+	}
+	parts = append(parts, strings.TrimSpace(s[start:]))
+	return parts
 }
 
 func generateFuncTest(fn FuncSignature) string {
@@ -663,18 +909,40 @@ func generateFuncTest(fn FuncSignature) string {
 			sb.WriteString(fmt.Sprintf("%s(%s)\n", fn.Name, args))
 		}
 	} else {
-		// Non-file function — generate basic callable test
+		// Non-file function — generate a callable test that adapts to the
+		// function's actual number of return values. Counting returns exactly
+		// (rather than assuming one value + optional error) is what lets us test
+		// multi-return functions like (int, int, int, error) instead of silently
+		// giving up and dropping to "executed".
 		sb.WriteString(fmt.Sprintf("\t// Verify %s is callable\n", fn.Name))
 
 		args := buildTestArgsDefault(fn.Params)
-		if fn.Returns != "" && strings.Contains(fn.Returns, "error") {
-			sb.WriteString(fmt.Sprintf("\t_, err := %s(%s)\n", fn.Name, args))
-			sb.WriteString("\t_ = err\n")
-		} else if fn.Returns != "" {
-			sb.WriteString(fmt.Sprintf("\tresult := %s(%s)\n", fn.Name, args))
-			sb.WriteString("\t_ = result\n")
-		} else {
+		n, hasErr := countReturns(fn.Returns)
+
+		switch {
+		case n == 0:
+			// No return values — just call it.
 			sb.WriteString(fmt.Sprintf("\t%s(%s)\n", fn.Name, args))
+		case hasErr:
+			// Last return is an error: blank all leading values, capture err.
+			//
+			// The error is deliberately NOT asserted on. This test supplies an
+			// invented argument, and a well-written function may correctly reject
+			// it — isPrime(0), a parser given an empty string, a divider given
+			// zero. Demanding "no error" would fail exactly the code that
+			// validates its input properly, turning good behaviour into a
+			// verification failure.
+			//
+			// What an invented input can honestly prove is that the signature is
+			// coherent, the function links, and calling it does not panic (the Go
+			// test runner fails on a panic by itself). That is the claim made here.
+			targets := strings.Repeat("_, ", n-1) + "err"
+			sb.WriteString(fmt.Sprintf("\t%s := %s(%s)\n", targets, fn.Name, args))
+			sb.WriteString("\t_ = err\n")
+		default:
+			// One or more non-error returns: blank them all, just prove it runs.
+			targets := strings.TrimSuffix(strings.Repeat("_, ", n), ", ")
+			sb.WriteString(fmt.Sprintf("\t%s = %s(%s)\n", targets, fn.Name, args))
 		}
 	}
 
@@ -727,13 +995,28 @@ func defaultValue(typ string) string {
 		return "0"
 	default:
 		if strings.HasPrefix(typ, "[]") {
-			return "nil"
+			// Provide a small non-empty slice so the function exercises its
+			// real logic instead of hitting an empty-input guard. A nil slice
+			// often triggers "empty" error branches and under-tests the code.
+			elem := typ[2:]
+			switch elem {
+			case "int", "int32", "int64", "uint", "uint32", "uint64", "byte":
+				return typ + "{1, 2, 3}"
+			case "float32", "float64":
+				return typ + "{1.0, 2.0, 3.0}"
+			case "string":
+				return typ + `{"a", "b", "c"}`
+			case "bool":
+				return typ + "{true, false}"
+			default:
+				return typ + "{}"
+			}
 		}
 		if strings.HasPrefix(typ, "*") {
 			return "nil"
 		}
 		if strings.HasPrefix(typ, "map[") {
-			return "nil"
+			return typ + "{}"
 		}
 		return `""`
 	}
@@ -968,19 +1251,6 @@ func BuildRetryPrompt(original string, verification VerificationResult) string {
 	if verification.CodeResult != nil && verification.CodeResult.Error != "" {
 		sb.WriteString("\nCompiler/runtime error:\n")
 		sb.WriteString(verification.CodeResult.Error + "\n")
-	}
-
-	// Add specific guidance for common patterns
-	hasOrphanBrace := false
-	for _, issue := range verification.Issues {
-		if strings.Contains(issue, "orphan closing brace") {
-			hasOrphanBrace = true
-		}
-	}
-
-	if hasOrphanBrace {
-		sb.WriteString("\nSPECIFIC FIX NEEDED: You wrote `value, err := fn()` followed by a stray `}`. ")
-		sb.WriteString("You need to add proper error handling: `if err != nil { return nil, err }` after the assignment.\n")
 	}
 
 	if verification.Suggestion != "" {

@@ -172,7 +172,8 @@ func (r *Router) executeSingle(context, task string, step int, stepType StepType
 
 	resp, err := r.single.Execute(context, task)
 	r.recordPerf(stepType, TierFast, err == nil, resp)
-	return resp, err
+	r.stampAction(resp)
+	return stampModel(resp, r.modelName(TierFast)), err
 }
 
 func (r *Router) executeQualityFirst(context, task string, step int, stepType StepType) (*runtime.ModelResponse, error) {
@@ -186,7 +187,8 @@ func (r *Router) executeQualityFirst(context, task string, step int, stepType St
 
 	resp, err := r.strong.Execute(context, task)
 	r.recordPerf(stepType, TierStrong, err == nil, resp)
-	return resp, err
+	r.stampAction(resp)
+	return stampModel(resp, r.modelName(TierStrong)), err
 }
 
 func (r *Router) executeCostOptimized(context, task string, step int, stepType StepType) (*runtime.ModelResponse, error) {
@@ -222,11 +224,45 @@ func (r *Router) executeCostOptimized(context, task string, step int, stepType S
 
 		resp, err = r.strong.Execute(context, task)
 		r.recordPerf(stepType, TierStrong, err == nil, resp)
-		return resp, err
+		r.stampAction(resp)
+		return stampModel(resp, strongName), err
 	}
 
 	r.recordPerf(stepType, tier, err == nil, resp)
-	return resp, err
+	r.stampAction(resp)
+	return stampModel(resp, modelName), err
+}
+
+// stampModel records which model actually produced a response. Per-step routing
+// means the configured model is not the model that ran — cost attribution and
+// the routing report both depend on this being ground truth from the call site.
+func stampModel(resp *runtime.ModelResponse, model string) *runtime.ModelResponse {
+	if resp != nil {
+		resp.Model = model
+	}
+	return resp
+}
+
+// stampAction rewrites the most recent decision's StepType to the action the
+// model actually took — a tool call or a completion — instead of the step type
+// that was planned when the decision was recorded (before the model ran). Without
+// this, a step planned as "complete" that the model answers with another tool
+// call is mislabeled [complete] in the routing report. Mirrors stampModel: the
+// report must reflect ground truth from the call site, not the plan. A nil resp
+// (the step errored, nothing ran) leaves the planned type untouched.
+func (r *Router) stampAction(resp *runtime.ModelResponse) {
+	if resp == nil {
+		return
+	}
+	action := StepComplete
+	if runtime.ResponseIsToolCall(resp) {
+		action = StepToolCall
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.decisions) > 0 {
+		r.decisions[len(r.decisions)-1].StepType = action
+	}
 }
 
 func (r *Router) selectTier(stepType StepType) Tier {

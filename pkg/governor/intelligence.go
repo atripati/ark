@@ -18,6 +18,41 @@ const (
 func ClassifyTask(query string) TaskType {
 	q := strings.ToLower(query)
 
+	// ── Coding FIRST — if someone says "write a function", it's coding
+	// regardless of how many sub-requirements they list.
+	// This MUST run before multi_step to prevent comma-counting from
+	// overriding clear coding intent. ──
+	codingSignals := []string{
+		"write a function", "write a go function", "write a python",
+		"write a script", "implement", "debug", "fix the bug",
+		"refactor", "algorithm", "compile", "syntax",
+		"api endpoint", "unit test", "code",
+		"write a class", "write a method", "write a program",
+		"generate code", "create a function", "build a function",
+		"write code", "coding", "write a go", "write a rust",
+		"write a java", "write a typescript", "csv reader",
+		"http handler", "server", "cli tool",
+	}
+	for _, sig := range codingSignals {
+		if strings.Contains(q, sig) {
+			return TaskCoding
+		}
+	}
+	// Also catch: "function" + action verb pattern (clearly coding)
+	if strings.Contains(q, "function") && (strings.Contains(q, "return") ||
+		strings.Contains(q, "error") || strings.Contains(q, "handle") ||
+		strings.Contains(q, "read") || strings.Contains(q, "write") ||
+		strings.Contains(q, "parse") || strings.Contains(q, "process")) {
+		return TaskCoding
+	}
+	// Catch: "write" + language/output signal
+	if strings.Contains(q, "write") && (strings.Contains(q, "struct") ||
+		strings.Contains(q, "interface") || strings.Contains(q, "package") ||
+		strings.Contains(q, "import") || strings.Contains(q, "func ")) {
+		return TaskCoding
+	}
+
+	// Multi-step (only if NOT coding)
 	multiStepSignals := []string{
 		"and then", "after that", "step by step", "first", "finally",
 		"compare", "analyze and", "find and", "list and",
@@ -30,18 +65,6 @@ func ClassifyTask(query string) TaskType {
 	}
 	if multiCount >= 2 || strings.Count(q, ",") >= 3 {
 		return TaskMultiStep
-	}
-
-	// Coding
-	codingSignals := []string{
-		"code", "function", "implement", "debug", "fix the bug",
-		"write a script", "refactor", "class", "algorithm",
-		"compile", "syntax", "api endpoint", "unit test",
-	}
-	for _, sig := range codingSignals {
-		if strings.Contains(q, sig) {
-			return TaskCoding
-		}
 	}
 
 	// Summarization
