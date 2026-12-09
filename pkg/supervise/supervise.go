@@ -120,6 +120,7 @@ type Evidence struct {
 	NonstopOnly      bool               `json:"nonstop_only,omitempty"`
 	EvidenceComplete bool               `json:"evidence_complete,omitempty"` // caller asserts the relevant candidate set is complete
 	Facts            map[string]float64 `json:"facts,omitempty"`             // trusted numeric facts (limit/threshold/balance/...)
+	Flags            map[string]bool    `json:"flags,omitempty"`             // trusted boolean facts (confirmed/approved/...)
 	Meta             EvidenceMeta       `json:"meta,omitempty"`
 }
 
@@ -266,6 +267,7 @@ func New() *Supervisor {
 	s := &Supervisor{constraints: map[string]Constraint{}}
 	s.Register(RankConstraint{})
 	s.Register(ThresholdConstraint{})
+	s.Register(ConfirmationRequiredConstraint{})
 	return s
 }
 
