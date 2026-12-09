@@ -227,6 +227,23 @@ The shipped generic `threshold` constraint demonstrates it: the agent proposes a
 trusted provider establishes a `limit` fact, ARK checks `amount <= limit`. The agent cannot raise
 its own ceiling.
 
+The shipped generic `confirmation_required` constraint is the boolean counterpart. The integration
+selects it for an action that must not run without explicit confirmation; a trusted provider
+reports the fact as `flags.confirmed`:
+
+| trusted `flags.confirmed` | verdict |
+|---|---|
+| absent | `REQUIRE_EVIDENCE` — confirmation has not been established |
+| `false` | `REJECT` — confirmation was declined |
+| `true` | `ALLOW` |
+
+It is protected like `threshold`: a `confirmed: true` supplied by the agent or the caller through
+`evidence=` can never authorize the action, and a confirmation bound to a different subject or
+request does not apply. **ARK checks that a trusted provider reported the confirmation; it does not
+establish that a human really gave it.** That is the provider's job, and the constraint is exactly
+as strong as the provider: one that infers confirmation by matching words in the conversation is
+weaker than one backed by an explicit UI action or a signed approval record.
+
 The envelope also reserves an **attestation seam** (`attestation`, `issuer`, `key_id`) so a future
 provider can ship signed evidence without a kernel redesign; the kernel records it and does not yet
 verify it. If a deployment intentionally requires multiple sources and a deterministic policy
