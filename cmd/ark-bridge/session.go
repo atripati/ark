@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/atripati/ark/pkg/authz"
+	"github.com/atripati/ark/pkg/controlreport"
 	"github.com/atripati/ark/pkg/cost"
 	"github.com/atripati/ark/pkg/supervise"
 	"github.com/atripati/ark/pkg/telemetry"
@@ -58,7 +59,8 @@ type sessionCmd struct {
 	Scope         string                   `json:"scope"`          // resource/entity affected (audit)
 	Namespace     string                   `json:"namespace"`      // tenant/application boundary (multi-tenant isolation; default "")
 	TransactionID string                   `json:"transaction_id"` // one authorization lifecycle; retry is isolated by this
-	AgentID       string                   `json:"agent_id"`       // logical agent making the proposal (audit metadata)
+	AgentID       string                   `json:"agent_id"`       // on check: logical agent making the proposal; on start: the session's agent identity
+	AgentName     string                   `json:"agent_name"`     // start: human-readable agent name for the fleet view
 	Proposed      supervise.ProposedAction `json:"proposed"`
 	// Evidence stays raw so it can be decoded STRICTLY (unknown/typo'd fields rejected) rather
 	// than silently coerced to Go zero values that could produce ALLOW.
@@ -132,12 +134,21 @@ type extSession struct {
 	authByDecision map[string]string
 	providers      map[string]bool // providers the external runtime reported using
 	seq            int
+
+	// Fleet reporting (fleet.go). fleet is nil unless ARK_CONTROL_ADDR is set; it only ever
+	// receives copies of what was already decided here.
+	agentID       string
+	agentName     string
+	fleet         *controlreport.Reporter
+	published     map[string]bool    // decision ids already sent to the control plane
+	gateMs        map[string]float64 // time ARK spent deciding each check
+	publishedCost float64            // spend already attached to a published decision
 }
 
 func newExtSession(c sessionCmd) *extSession {
 	runID := c.RunID
 	if runID == "" {
-		runID = fmt.Sprintf("ext-run-%d", time.Now().UnixNano())
+		runID = newRunID()
 	}
 	prov := c.Provider
 	if prov == "" {
@@ -156,6 +167,7 @@ func newExtSession(c sessionCmd) *extSession {
 		supervision: sv, budget: budget, sup: supervise.New(),
 		byID: map[string]*telemetry.DecisionRecord{}, prov: map[string]*decisionProv{},
 		authByDecision: map[string]string{}, providers: map[string]bool{},
+		agentID: strings.TrimSpace(c.AgentID), agentName: strings.TrimSpace(c.AgentName),
 	}
 	// Durable mode is opt-in via ARK_AUTHZ_DIR. If the durable store cannot be opened, we do NOT
 	// silently fall back to in-memory for a session that asked for durability — we remember the
@@ -170,6 +182,7 @@ func newExtSession(c sessionCmd) *extSession {
 	} else {
 		s.store = authz.NewMemStore()
 	}
+	s.attachFleet()
 	return s
 }
 
@@ -178,6 +191,7 @@ func newExtSession(c sessionCmd) *extSession {
 // constraint, a missing scope, or malformed evidence are refused as errors — never silently
 // turned into ALLOW.
 func (s *extSession) check(c sessionCmd) map[string]any {
+	gateStart := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -295,6 +309,10 @@ func (s *extSession) check(c sessionCmd) map[string]any {
 			"supervision.idempotency_key", "supervision.issued_at_unix"},
 	}
 	s.auditEvent("issued", rec)
+	s.gateMs[id] = float64(time.Since(gateStart).Microseconds()) / 1000
+	if d.Verdict != supervise.Allow {
+		s.publishDecision(rec) // a blocked action can never execute: its outcome is already known
+	}
 	return map[string]any{
 		"ok": true, "decision_id": id,
 		"verdict": string(d.Verdict), "reason": d.Reason,
@@ -653,6 +671,13 @@ func (s *extSession) record(c sessionCmd) map[string]any {
 	rep("executed")
 	if rec.Supervision != nil {
 		rec.Supervision.Executed = &executed
+		if executed {
+			// The outcome is now known. An ALLOW reported as not executed stays unpublished until it
+			// executes or the session ends, because a decision can be published only once.
+			s.publishDecision(rec)
+		}
+	} else {
+		s.publishObservation(rec)
 	}
 	return map[string]any{"ok": true, "decision_id": rec.ID}
 }
@@ -676,7 +701,15 @@ func (s *extSession) finish(c sessionCmd) map[string]any {
 	for prov := range s.providers {
 		run.Providers[prov] = "reported"
 	}
-	return map[string]any{"ok": true, "run_result": run, "provenance": s.provenanceObj()}
+	reply := map[string]any{"ok": true, "run_result": run, "provenance": s.provenanceObj()}
+	outcome := "completed"
+	if !c.Success {
+		outcome = "failed"
+	}
+	if st := s.closeFleet(outcome, run.TotalCost); st != nil {
+		reply["control_plane"] = st
+	}
+	return reply
 }
 
 func (s *extSession) provenanceObj() map[string]any {
@@ -749,6 +782,9 @@ func runSession() {
 			w.Flush()
 		}
 		if err != nil {
+			if s != nil {
+				s.abandon() // input ended without finish: do not leave the task "running" in the fleet view
+			}
 			return // EOF or read error ends the session
 		}
 	}

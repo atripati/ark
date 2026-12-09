@@ -53,7 +53,8 @@ class ARK:
         return self._bridge.call({"kind": "hello"})
 
     def trace(self, task: str, *, task_type: Optional[str] = None,
-              provider: str = "openai", budget: int = 4) -> RunSession:
+              provider: str = "openai", budget: int = 4,
+              agent: Optional[str] = None, agent_name: Optional[str] = None) -> RunSession:
         """Open an external-agent trace: keep your own agent/model/tools and attach ARK
         around your runtime. Use as a context manager:
 
@@ -64,9 +65,15 @@ class ARK:
 
         Supervision follows this client's setting: ARK(supervision="experimental").trace(...)
         enables run.check(...). ARK never executes your agent — you do.
+
+        ``agent`` is a stable id for the agent doing this work and ``agent_name`` its readable
+        name. They matter when ``ARK_CONTROL_ADDR`` points at a running ``ark serve``: the trace
+        is then published to the control plane as one task of that agent, and ``ark agents``
+        shows it. Traces opened without an agent are grouped under "unknown".
         """
         return RunSession(task, task_type=task_type, supervision=self.supervision,
-                          provider=provider, budget=budget, providers=self._providers)
+                          provider=provider, budget=budget, providers=self._providers,
+                          agent=agent, agent_name=agent_name)
 
     def supervise(self, constraint: str, proposed: dict, evidence: dict,
                   retry_count: int = 0, budget: int = 4) -> SupervisionResult:

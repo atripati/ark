@@ -19,7 +19,8 @@ from .models import (
 
 
 def trace(task: str, *, supervision: str = "off", task_type: Optional[str] = None,
-          provider: str = "openai", budget: int = 4, providers: Optional[dict] = None) -> RunSession:
+          provider: str = "openai", budget: int = 4, providers: Optional[dict] = None,
+          agent: Optional[str] = None, agent_name: Optional[str] = None) -> RunSession:
     """Open an external-agent trace with a default client. Keep your own agent/model/tools
     and attach ARK around your runtime:
 
@@ -28,10 +29,13 @@ def trace(task: str, *, supervision: str = "off", task_type: Optional[str] = Non
             ...                                  # your loop reports decisions
         result = run.result                      # canonical RunResult
 
-    Pass supervision="experimental" to enable run.check(...) gating.
+    Pass supervision="experimental" to enable run.check(...) gating. Pass agent="..." (and
+    optionally agent_name="...") so the trace is attributed to that agent in the control plane
+    when ARK_CONTROL_ADDR is set.
     """
-    return ARK(supervision=supervision, providers=providers).trace(task, task_type=task_type,
-                                                                   provider=provider, budget=budget)
+    return ARK(supervision=supervision, providers=providers).trace(
+        task, task_type=task_type, provider=provider, budget=budget,
+        agent=agent, agent_name=agent_name)
 
 
 __all__ = [

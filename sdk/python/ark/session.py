@@ -229,7 +229,8 @@ class RunSession:
 
     def __init__(self, task: str, *, task_type: Optional[str] = None, supervision: str = "off",
                  provider: str = "openai", budget: int = 4, run_id: Optional[str] = None,
-                 transport: Optional[_SessionProc] = None, providers: Optional[dict] = None):
+                 transport: Optional[_SessionProc] = None, providers: Optional[dict] = None,
+                 agent: Optional[str] = None, agent_name: Optional[str] = None):
         if supervision not in ("off", "experimental"):
             raise ValueError("supervision must be 'off' or 'experimental'")
         self.task = task
@@ -245,6 +246,10 @@ class RunSession:
         self._provenance: Optional[dict] = None
         self._finished = False
         self._started = False
+        # Fleet identity: which agent this trace belongs to in the control plane (`ark agents`).
+        self._agent = agent
+        self._agent_name = agent_name
+        self._control_plane: Optional[dict] = None
 
     # -- lifecycle -----------------------------------------------------------------
     def __enter__(self) -> "RunSession":
@@ -253,6 +258,7 @@ class RunSession:
             "cmd": "start", "task": self.task, "task_type": self._task_type or "",
             "supervision": self._supervision, "provider": self._provider,
             "budget": self._budget, "run_id": self.run_id or "",
+            "agent_id": self._agent or "", "agent_name": self._agent_name or "",
         })
         try:  # refuse a stale/incompatible bridge BEFORE any supervision is trusted
             check_bridge_compat(r)
@@ -411,6 +417,7 @@ class RunSession:
         })
         self._result = RunResult.from_dict(r["run_result"])
         self._provenance = r.get("provenance")
+        self._control_plane = r.get("control_plane")
         self._finished = True
         return self._result
 
@@ -426,6 +433,17 @@ class RunSession:
         """Per-decision {reported:[...], derived:[...]} split — which facts came from your
         runtime vs which ARK generated. Available after the trace finishes."""
         return self._provenance
+
+    @property
+    def control_plane(self) -> Optional[dict]:
+        """Delivery account for fleet reporting, available after the trace finishes.
+
+        ``None`` when reporting is off (``ARK_CONTROL_ADDR`` not set). Otherwise
+        ``{"enabled", "addr", "sent", "dropped", "complete", "error"}``: ``complete`` is true only
+        if every record reached the control plane. Reporting never blocks or changes a verdict,
+        so a control plane that is down shows up here as ``dropped`` — not as an exception.
+        """
+        return self._control_plane
 
     def report(self, verbose: bool = False, file=None) -> None:
         """Print a human-readable report of this run. Quiet by default: nothing is printed

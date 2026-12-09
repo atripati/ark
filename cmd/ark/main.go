@@ -80,6 +80,25 @@ func main() {
 	case "supervise":
 		runSupervise()
 
+	case "serve":
+		runServe()
+
+	case "status":
+		runStatus()
+
+	case "demo-session":
+		runDemoSession()
+
+	case "agents":
+		runAgents()
+
+	case "agent":
+		if len(os.Args) < 3 {
+			fmt.Fprintln(os.Stderr, "usage: ark agent <name-or-id>")
+			os.Exit(1)
+		}
+		runAgentView(os.Args[2])
+
 	case "help", "--help", "-h":
 		printUsage()
 
@@ -99,6 +118,11 @@ Commands:
   bench        Run the MCP token bloat benchmark (see the savings)
   demo         Run the dynamic context engine demo (see load→adapt→retry)
   demo-learn   Prove ARK learns: ranking improves across 3 simulated runs
+  serve        Start the local ARK live supervisor
+  status       Show status of the running ARK supervisor
+  agents       List observed agents and their reliability rollup
+  agent        Show one agent's tasks, ARK decisions, recovery, and cost (ark agent <name>)
+  demo-session Publish a demo observability + supervision session to the supervisor
   version      Print version
   help         Show this help
 
