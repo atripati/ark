@@ -736,6 +736,10 @@ func (r *SQLiteRegistry) CompleteTask(sessionID string, c TaskComplete) error {
 		return err
 	}
 	// recovery eligibility and success are task-level, orthogonal to per-action blocks.
+	if _, err := tx.Exec(`UPDATE agents SET cost_usd=cost_usd+? WHERE agent_id=?`, c.CostUSD, agentID); err != nil {
+		r.seq--
+		return err
+	}
 	if hadRej == 1 {
 		if _, err := tx.Exec(`UPDATE agents SET recovery_eligible=recovery_eligible+1 WHERE agent_id=?`, agentID); err != nil {
 			r.seq--

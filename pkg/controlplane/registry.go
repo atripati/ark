@@ -43,11 +43,14 @@ const (
 	KindHandoffObserved  EventKind = "handoff_observed"
 	KindToolCallObserved EventKind = "tool_call_observed"
 	KindProposalObserved EventKind = "proposal_observed"
+	// KindModelCallObserved is a model invocation the runtime reported (model, tokens and cost
+	// travel in Fields). It lets a run's non-tool steps appear in the agent's history.
+	KindModelCallObserved EventKind = "model_call_observed"
 )
 
 func validKind(k EventKind) bool {
 	switch k {
-	case KindAgentObserved, KindHandoffObserved, KindToolCallObserved, KindProposalObserved:
+	case KindAgentObserved, KindHandoffObserved, KindToolCallObserved, KindProposalObserved, KindModelCallObserved:
 		return true
 	}
 	return false
@@ -632,10 +635,15 @@ func (r *MemRegistry) CompleteTask(sessionID string, c TaskComplete) error {
 	t.verified = c.Verified
 	t.endedAt = now
 	t.costUSD += c.CostUSD
+	// Spend reported at completion (cost not attached to any decision — typically the model calls)
+	// is real spend whether or not the task succeeded, so it counts toward the agent and fleet
+	// totals, not only toward the cost of completed tasks.
+	r.costUSD += c.CostUSD
 	a := r.agents[t.agentID]
 	if a == nil { // defensive; task always has an agent
 		a = r.agentFor(t.agentID, t.displayName)
 	}
+	a.costUSD += c.CostUSD
 	// recovery eligibility and success are TASK-level, orthogonal to per-action blocks.
 	if t.hadRejection {
 		a.recoveryEligible++

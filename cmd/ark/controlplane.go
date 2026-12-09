@@ -206,7 +206,8 @@ func runAgentView(ref string) {
 			case "task_start":
 				fmt.Printf("      task_start: %s\n", e.Detail)
 			case "proposal":
-				fmt.Printf("      proposal:   %s %s\n", e.Detail, e.Tool)
+				// A REPORTED observation (tool call, model call, proposal): what the agent said it did.
+				fmt.Printf("      reported:   %s %s\n", e.Detail, e.Tool)
 			case "decision":
 				exec := "not executed"
 				if e.Executed {

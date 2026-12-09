@@ -346,3 +346,58 @@ func TestServeRefusesNonLoopback(t *testing.T) {
 		t.Fatalf("Serve on 0.0.0.0: err=%v, want ErrNotLoopback", err)
 	}
 }
+
+// Spend reported when a task ends (cost not attached to any decision, typically model calls) is
+// real spend: it must reach the agent and fleet totals on both backends, whatever the outcome.
+func TestParity_CompletionCostCountsTowardAgentAndFleet(t *testing.T) {
+	eachRegistry(t, func(t *testing.T, r Registry) {
+		sid := mustSession(t, r)
+		for _, tc := range []struct {
+			task    string
+			outcome TaskOutcome
+		}{{"t-ok", TaskCompleted}, {"t-bad", TaskFailed}} {
+			if err := r.StartTask(sid, TaskStart{TaskID: tc.task, AgentID: "a1", DisplayName: "A"}); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := r.IngestDecision(sid, DecisionEvent{DecisionID: "d-" + tc.task, Verdict: VerdictAllow,
+				AgentID: "a1", DisplayName: "A", TaskID: tc.task, Executed: true, CostUSD: 0.25}); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.CompleteTask(sid, TaskComplete{TaskID: tc.task, Outcome: tc.outcome, CostUSD: 1.0}); err != nil {
+				t.Fatal(err)
+			}
+			// finalizing twice must not count the spend twice
+			if err := r.CompleteTask(sid, TaskComplete{TaskID: tc.task, Outcome: tc.outcome, CostUSD: 1.0}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		d, ok := r.Agent("a1")
+		if !ok {
+			t.Fatal("agent missing")
+		}
+		if got := d.Summary.CostUSD; got < 2.4999 || got > 2.5001 {
+			t.Fatalf("agent cost = %v, want 2.5 (two tasks, each 0.25 decision + 1.0 at completion)", got)
+		}
+		if got := d.Summary.CompletedCostUSD; got < 1.2499 || got > 1.2501 {
+			t.Fatalf("completed-task cost = %v, want 1.25 (the failed task is excluded)", got)
+		}
+		if got := r.Snapshot().CostUSD; got < 2.4999 || got > 2.5001 {
+			t.Fatalf("fleet cost = %v, want 2.5", got)
+		}
+	})
+}
+
+func TestParity_ModelCallObservationIsAccepted(t *testing.T) {
+	eachRegistry(t, func(t *testing.T, r Registry) {
+		sid := mustSession(t, r)
+		ev := ReportedEvent{EventID: "e1", Kind: KindModelCallObserved, AgentID: "a1",
+			Fields: map[string]string{"model": "m", "input_tokens": "10"}}
+		st, fresh, err := r.Ingest(sid, ev)
+		if err != nil || !fresh {
+			t.Fatalf("model_call_observed must be a valid observation: fresh=%v err=%v", fresh, err)
+		}
+		if st.Provenance != ProvenanceReported || st.Fields["model"] != "m" {
+			t.Fatalf("stored event: %+v", st)
+		}
+	})
+}

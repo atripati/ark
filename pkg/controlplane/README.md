@@ -4,10 +4,11 @@ The control plane is the fleet view: one local server that agent integrations re
 set of commands that answer, per agent, what it is doing, what ARK allowed or rejected and why,
 whether it recovered after a rejection, whether it finished its task, and what it cost.
 
-**Status: experimental and unreleased.** It is not part of the `ark-agent-runtime` wheel, and the
-Python SDK does not report into it yet. Today the only publisher is `ark demo-session` and code
-that uses the Go `Client` in this package directly. The wire format and the database schema may
-change without a migration path until this notice is removed.
+**Status: experimental and unreleased.** The server (`ark serve`) is not part of the
+`ark-agent-runtime` wheel; build it from this repository. The Python SDK reports into it from this
+branch onward (see "Reporting from the Python SDK"); the wheels published on PyPI so far
+(up to 0.1.0rc2) do not. The wire format and the database schema may change without a migration
+path until this notice is removed.
 
 It performs **no supervision**. ALLOW / REJECT decisions are made by the kernel (`pkg/supervise`,
 `pkg/authz`). If this server is down, slow, or wrong, no verdict changes.
@@ -35,6 +36,53 @@ ark demo-session          # leave running; Ctrl+C ends the session
 ark agents
 ark agent "Seat Booking Agent"
 ```
+
+## Reporting from the Python SDK
+
+Point the SDK at a running server with the same two variables and name the agent on the trace:
+
+```bash
+export ARK_CONTROL_ADDR=127.0.0.1:7420
+export ARK_CONTROL_TOKEN=choose-a-secret
+```
+
+```python
+from ark import ARK
+
+ark = ARK(supervision="experimental")
+with ark.trace("book the 2nd-cheapest direct flight",
+               agent="booker-7", agent_name="Flight Booker") as run:
+    verdict = run.check(...)        # unchanged
+    ...
+print(run.control_plane)            # {'enabled': True, 'sent': 5, 'dropped': 0, 'complete': True, ...}
+```
+
+Each trace becomes one task of that agent. What is published, and when:
+
+| from the trace | published as | when |
+|---|---|---|
+| the trace opening | task start (task id = run id) | at start |
+| `check()` that did not ALLOW | DERIVED decision, with the reason | immediately |
+| `check()` that returned ALLOW | DERIVED decision, with executed yes/no | when `record(of=...)` reports execution, otherwise when the trace ends |
+| `record()` with no `of=` | REPORTED event (`tool_call_observed` / `model_call_observed`) carrying model, tokens and cost | immediately |
+| the trace ending | task completion: `completed` if `success=True`, `failed` otherwise, `abandoned` if the process went away without finishing | at finish |
+
+Properties that are tested, not just intended:
+
+- **Off unless `ARK_CONTROL_ADDR` is set.** Without it nothing is sent and `run.control_plane` is `None`.
+- **Never on the supervision path.** Reports are queued and sent by a background worker in the
+  bridge. A server that is down, slow or hung does not delay `check()` or change a verdict.
+- **Loss is counted.** `run.control_plane` says how many records were sent and how many were
+  dropped, and why. A missing token drops the decisions and the task (the server would refuse
+  them) and says so; observations still go through.
+- **Cost adds up.** The agent's cost in the fleet view equals `run.result.total_cost` for its traces.
+- **`verified` is always false** for SDK traces: `success=True` is the integration's own claim.
+- **Give every agent an `agent`.** Traces without one are all grouped under `unknown`.
+- **`run_id` must be unique** if you set it yourself, because it is the fleet-wide task id. The
+  generated one is.
+
+The reporter lives in `pkg/controlreport` and uses only the standard library, so the bridge binary
+shipped in the wheel does not link this server or SQLite.
 
 ## Configuration
 
@@ -84,9 +132,15 @@ These are open, not hidden:
 - **Single host.** No remote access, no TLS, no per-agent credentials. One shared token gates all
   trusted writes, so any process holding it can publish decisions for any agent id.
 - **Agent identity is asserted, not authenticated.** `agent_id` is whatever the integration sends.
-- **No model or token data.** Cost is the dollar figure attached to a decision or a task
-  completion. Spend by model or by tool is not available here yet, although the SDK's `RunResult`
-  has it.
+- **No spend breakdown.** Model and token counts arrive as fields on REPORTED events and are stored,
+  but the views only total dollars per agent and per task. Spend by model or by tool is not shown
+  yet, although the SDK's `RunResult` has it.
+- **Spend from model calls is counted when the task ends.** If the agent process dies, the
+  bridge marks the task abandoned with the spend known so far. If the bridge itself is killed, or
+  the control plane is unreachable at that moment, the task stays "in progress" and that spend
+  never arrives.
+- **Reports are not retried across an outage.** Records produced while the server is unreachable
+  are dropped and counted, not buffered to disk and replayed.
 - **Task ownership is not enforced on decisions.** A decision naming another agent's task id is
   attached to that task. Whether tasks may span agents (handoffs) is an open design question.
 - **Read failures are not surfaced.** A database read error yields an empty listing rather than an
