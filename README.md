@@ -220,20 +220,37 @@ The release candidate was installed into a clean environment outside the source 
 
 ## Evidence
 
-Two separate results, held to their own scope.
+Three results, each held to its own scope. One of them is a null result, and it is listed on purpose.
 
-### A scoped benchmark: tau-bench airline, K=16
+### A scoped benchmark: one tau-bench airline task, 16 seeded trials
 
-Paired evaluation on one constrained recovery failure class.
+This is **one task** (airline task 35: book the second-cheapest qualifying itinerary) run as 16 seeded trials with supervision off and on. It is not 16 different tasks. The same 16 seeds were run twice, with two implementations of the same rank rule:
 
-| supervision | tasks passed | rate |
-|---|---|---|
-| OFF | 1 of 16 | 6.25% |
-| ON | 13 of 16 | 81.25% |
+| implementation of the rule | OFF trials passed | ON trials passed | change | recoveries attributable to ARK |
+|---|---|---|---|---|
+| research prototype (frozen reference) | 1 of 16 | 13 of 16 | +75 points | 9 |
+| the kernel in this repository (`pkg/supervise`) | 0 of 16 | 9 of 16 | +56 points | 7 |
 
-That is +75 percentage points, with nine directly attributable recoveries and zero observed regressions. Rank was satisfied on all 16 of 16 trials, with zero false rejects and zero evidence leakage.
+What was identical in both runs, and is the part the rule controls: the rank-2 itinerary was booked in 16 of 16 ON trials, with zero false rejects, zero false allows, zero ARK-caused regressions, zero exhausted recoveries and zero evidence leakage.
 
-Scope: this is one constrained recovery failure class in the tau-bench airline research environment. tau-bench airline is a research benchmark, not an airline. It is not evidence that ARK improves every agent or every workload, and it does not solve hallucinations.
+What differed, and why the pass counts differ: every ON failure, in both runs, was a correct rank-2 booking that failed on a different field, a passenger date of birth the agent invented. ARK had no rule for that field. It happened 3 times in the first run and 7 times in the second; the OFF arm, which uses no ARK at all, also moved between runs (1 pass, then 0).
+
+In the first run, 12 trials went from OFF-fail to ON-pass. Nine followed an ARK rejection and are attributed to ARK. Three passed with no rejection and are not credited to ARK.
+
+Scope: this is one failure class on one task in the tau-bench airline research environment, at K=16. tau-bench airline is a research benchmark, not an airline. The honest reading is that ARK reliably enforced the one rule it was given, and that this raised the pass rate on a task where the unsupervised agent almost always broke that rule. It is not evidence that ARK improves every agent or every workload, and it does not solve hallucinations: the date-of-birth failures above are hallucinations it did not catch. The raw trial logs for these runs are kept with the research code and are not in this repository.
+
+### A null result: a capable agent that can verify for itself
+
+A seat-change workload (20 scenarios, 5 trials each, supervision off and on, 200 trials, `gpt-4.1-mini`, `ark-agent-runtime==0.1.0rc2`). Both arms had a lookup tool, so the agent could check a reservation before acting.
+
+| outcome | OFF | ON | difference (95% CI) |
+|---|---|---|---|
+| correct abstention on invalid tasks | 100% | 100% | 0 points [0, 0] |
+| overall verified completion | 96% | 97% | +1 point [-2, +4] |
+
+The agent proposed zero invalid actions, so ARK blocked nothing and its enforcement was never exercised. There were zero false rejections, and the gate added about 2.5 ms (p50). On this workload ARK made no measurable difference. An earlier version of the same experiment showed +60 points, and that gain came almost entirely from a baseline agent that had no way to verify, not from ARK.
+
+What this means for what ARK is for: it does not raise the average success of an agent that already does the right thing. Its purpose is the cases where an agent does propose a consequential action that breaks a rule. How often that happens with capable agents on realistic work, and so how much ARK is worth there, has not been measured yet.
 
 ### A small local paired evaluation
 
