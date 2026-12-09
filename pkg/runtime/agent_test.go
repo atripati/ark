@@ -9,20 +9,6 @@ import (
 	ctx "github.com/atripati/ark/pkg/context"
 )
 
-func setupTestAgent() (*Agent, *ctx.Manager) {
-	mgr := ctx.NewManager(ctx.DefaultBudget(200000))
-	mgr.RegisterTool("github_list_repos", "github_list_repos",
-		"list repos: list GitHub repositories for a user",
-		`{"name":"github_list_repos"}`)
-	mgr.RegisterTool("github_get_repo", "github_get_repo",
-		"get repo: get repository details",
-		`{"name":"github_get_repo"}`)
-	engine := ctx.NewEngine(mgr, ctx.DefaultEngineConfig())
-	return nil, mgr
-	_ = engine
-	return nil, mgr
-}
-
 func TestGroundingGateRejectsUngroundedAnswer(t *testing.T) {
 	mgr := ctx.NewManager(ctx.DefaultBudget(200000))
 	mgr.RegisterTool("github_list_repos", "github_list_repos",

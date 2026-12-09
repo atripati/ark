@@ -11,15 +11,18 @@ import (
 )
 
 type VerificationResult struct {
-	Passed       bool            `json:"passed"`
-	Score        float64         `json:"score"`
-	Level        string          `json:"level"`
-	Issues       []string        `json:"issues"`
-	Suggestion   string          `json:"suggestion"`
-	CodeResult   *CodeExecResult `json:"code_result,omitempty"`
-	Report       *VerifyReport   `json:"report,omitempty"`
-	FixedCode    string          `json:"fixed_code,omitempty"`   // auto-fixed code for output
-	Minimization *MinimizeResult `json:"minimization,omitempty"` // verified minimization outcome
+	Passed     bool            `json:"passed"`
+	Score      float64         `json:"score"`
+	Level      string          `json:"level"`
+	Issues     []string        `json:"issues"`
+	Suggestion string          `json:"suggestion"`
+	CodeResult *CodeExecResult `json:"code_result,omitempty"`
+	Report     *VerifyReport   `json:"report,omitempty"`
+	FixedCode  string          `json:"fixed_code,omitempty"` // auto-fixed code for output
+	// FixedLanguage is the language of FixedCode, so the caller can label the
+	// replacement block correctly instead of assuming Go.
+	FixedLanguage string          `json:"fixed_language,omitempty"`
+	Minimization  *MinimizeResult `json:"minimization,omitempty"` // verified minimization outcome
 }
 
 // Note: the minimizer is NOT held in package-level state. It was, and that made
@@ -119,11 +122,16 @@ func verifyCodeResponse(minimizer Minimizer, response string, originalTask strin
 	}
 
 	// Phase 1.5: Auto-fix common model errors BEFORE any validation.
-	if best.Language == "go" || best.Language == "" || best.Language == "unknown" {
+	// The fixer rewrites Go error-handling idioms, so it must only ever see Go.
+	// Running it over Python or JavaScript would "repair" correct code into
+	// something else and then present the result as verified.
+	goCode := isGoBlock(best)
+	if goCode {
 		fixed := AutoFixGoCode(best.Code)
 		if fixed != best.Code {
 			best.Code = fixed
 			result.FixedCode = fixed // save for output replacement
+			result.FixedLanguage = "go"
 		}
 	}
 
@@ -174,6 +182,7 @@ func verifyCodeResponse(minimizer Minimizer, response string, originalTask strin
 				if mr.Applied {
 					best.Code = mr.MinimizedCode
 					result.FixedCode = mr.MinimizedCode // deliver the smaller verified code
+					result.FixedLanguage = best.Language
 					report.Checks = append(report.Checks, VerifyCheck{"minimization", true,
 						fmt.Sprintf("reduced %d→%d lines (%.0f%% smaller)", mr.OriginalLines, mr.FinalLines, mr.Reduction)})
 				}
@@ -226,7 +235,10 @@ func verifyCodeResponse(minimizer Minimizer, response string, originalTask strin
 
 	// Phase 5: Task fulfillment check — did the code actually do what was asked?
 	// This prevents the model from dropping requirements to pass compilation.
-	if originalTask != "" && result.Score >= 0.6 {
+	// The fulfillment checks look for Go packages and Go idioms, so they apply to
+	// Go only. For other languages no claim is made either way: a correct Python
+	// solution must not be failed for "not importing net/http".
+	if goCode && originalTask != "" && result.Score >= 0.6 {
 		fulfillmentIssues := checkTaskFulfillment(originalTask, best.Code)
 		if len(fulfillmentIssues) > 0 {
 			fulfillmentPassed := false
@@ -1091,6 +1103,21 @@ func extractCodeBlocks(text string) []CodeBlock {
 		blocks = append(blocks, CodeBlock{Language: lang, Code: code})
 	}
 	return blocks
+}
+
+// isGoBlock reports whether a code block should be treated as Go. A block the
+// model labelled is taken at its word. An unlabelled block that could not be
+// identified is treated as Go only when it contains a Go function declaration —
+// bare Go snippets (no package line) are common, but "unknown" alone is not
+// evidence of Go.
+func isGoBlock(b CodeBlock) bool {
+	switch b.Language {
+	case "go", "golang":
+		return true
+	case "", "unknown":
+		return strings.Contains(b.Code, "func ")
+	}
+	return false
 }
 
 func detectCodeLanguage(code string) string {
