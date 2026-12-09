@@ -25,6 +25,11 @@ func controlToken() string { return os.Getenv("ARK_CONTROL_TOKEN") }
 
 func runServe() {
 	addr := controlPlaneAddr()
+	// Checked before opening any storage, so a refused address leaves nothing behind.
+	if err := controlplane.ValidateLoopbackAddr(addr); err != nil {
+		fmt.Fprintf(os.Stderr, "ark serve: %v\n", err)
+		os.Exit(1)
+	}
 
 	server := controlplane.NewServer(version).WithControlToken(controlToken())
 
@@ -105,6 +110,9 @@ func runStatus() {
 	fmt.Printf("pid:             %d\n", status.PID)
 	fmt.Printf("uptime:          %s\n", uptime)
 	fmt.Printf("active sessions: %d\n", status.ActiveSessions)
+	fmt.Printf("agents:          %d\n", status.Agents)
+	fmt.Printf("tasks:           %d total, %d completed, %d recovered after a rejection\n",
+		status.TasksTotal, status.TasksCompleted, status.Recoveries)
 	fmt.Printf("events:          %d   (REPORTED observations)\n", status.Events)
 	fmt.Printf("decisions:       %d   (DERIVED ARK verdicts)\n", status.Decisions)
 	fmt.Printf("  allow:         %d\n", status.Allow)

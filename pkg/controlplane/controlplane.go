@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -120,8 +121,34 @@ func (s *Server) WithSessionTTL(ttl time.Duration) *Server {
 	return s
 }
 
-// Serve starts the session janitor and blocks serving HTTP on addr.
+// ErrNotLoopback is returned when the server is asked to listen on a non-loopback address.
+var ErrNotLoopback = errors.New("controlplane: refusing to listen on a non-loopback address")
+
+// ValidateLoopbackAddr reports whether addr (host:port) binds only the local machine. The control
+// plane's read endpoints and its REPORTED-event ingest are unauthenticated by design, which is
+// acceptable only on loopback. Until those paths carry authentication, any other bind address —
+// including an empty host, which means "every interface" — is refused rather than quietly exposing
+// fleet data and an open ingest endpoint to the network.
+func ValidateLoopbackAddr(addr string) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("controlplane: invalid listen address %q: %w", addr, err)
+	}
+	if host == "localhost" {
+		return nil
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return nil
+	}
+	return fmt.Errorf("%w: %q (use 127.0.0.1:<port>)", ErrNotLoopback, addr)
+}
+
+// Serve starts the session janitor and blocks serving HTTP on addr. addr must be a loopback
+// address; see ValidateLoopbackAddr.
 func (s *Server) Serve(addr string) error {
+	if err := ValidateLoopbackAddr(addr); err != nil {
+		return err
+	}
 	stop := s.startJanitor()
 	defer close(stop)
 

@@ -19,9 +19,7 @@ package controlplane
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,13 +32,16 @@ import (
 )
 
 // SchemaVersion is the on-disk schema version (loud-fail on mismatch, like the authz store).
-const SchemaVersion = 1
+//
+// Version history:
+//
+//	1 — prototype schema (never released).
+//	2 — persists every field the ingest API accepts (event fields, evidence provider, retry,
+//	    session labels) and scopes decision ids per session, matching events and MemRegistry.
+const SchemaVersion = 2
 
 // compile-time assurance the durable store satisfies the same seam as the in-memory one.
 var _ Registry = (*SQLiteRegistry)(nil)
-
-// ErrConflict is returned when a record id is reused with a different payload (strict idempotency).
-var ErrConflict = errors.New("controlplane: id reused with a conflicting payload")
 
 // ErrSchemaMismatch is returned when an existing database has an incompatible schema version.
 var ErrSchemaMismatch = errors.New("controlplane: incompatible database schema version")
@@ -93,23 +94,26 @@ const sqliteSchema = `
 CREATE TABLE IF NOT EXISTS schema_meta (version INTEGER NOT NULL);
 
 CREATE TABLE IF NOT EXISTS sessions (
-  id TEXT PRIMARY KEY, source TEXT, started_at INTEGER, last_seen INTEGER, ended_at INTEGER, active INTEGER
+  id TEXT PRIMARY KEY, source TEXT, labels TEXT, started_at INTEGER, last_seen INTEGER, ended_at INTEGER,
+  active INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS events (
   seq INTEGER NOT NULL, session_id TEXT, event_id TEXT, kind TEXT, agent_id TEXT, display_name TEXT,
   task_id TEXT, tool TEXT, transaction_id TEXT, reported_seq INTEGER, reported_at INTEGER,
-  ingested_at INTEGER, payload_hash TEXT,
+  ingested_at INTEGER, fields TEXT, payload_hash TEXT,
   PRIMARY KEY (session_id, event_id)
 );
 CREATE INDEX IF NOT EXISTS idx_events_agent ON events(agent_id);
 CREATE INDEX IF NOT EXISTS idx_events_task ON events(task_id);
 
 CREATE TABLE IF NOT EXISTS decisions (
-  seq INTEGER NOT NULL, session_id TEXT, decision_id TEXT PRIMARY KEY, verdict TEXT, agent_id TEXT,
+  seq INTEGER NOT NULL, session_id TEXT, decision_id TEXT, verdict TEXT, agent_id TEXT,
   display_name TEXT, task_id TEXT, tool TEXT, constraint_name TEXT, scope TEXT, transaction_id TEXT,
-  proposed_fp TEXT, evidence_fp TEXT, evidence_trust TEXT, executed INTEGER, auth_state TEXT,
-  reason TEXT, cost_usd REAL, latency_ms REAL, reported_at INTEGER, ingested_at INTEGER, payload_hash TEXT
+  proposed_fp TEXT, evidence_fp TEXT, evidence_provider TEXT, evidence_trust TEXT, executed INTEGER,
+  auth_state TEXT, reason TEXT, cost_usd REAL, latency_ms REAL, retry INTEGER, reported_at INTEGER,
+  ingested_at INTEGER, payload_hash TEXT,
+  PRIMARY KEY (session_id, decision_id)
 );
 CREATE INDEX IF NOT EXISTS idx_dec_agent ON decisions(agent_id);
 CREATE INDEX IF NOT EXISTS idx_dec_task ON decisions(task_id);
@@ -337,10 +341,28 @@ func (r *SQLiteRegistry) Checkpoint() WALStats {
 	return r.WALStats()
 }
 
-func hashFields(v any) string {
-	b, _ := json.Marshal(v)
-	h := sha256.Sum256(b)
-	return hex.EncodeToString(h[:])
+// marshalStringMap encodes a string map for storage. A nil or empty map is stored as "" so an
+// absent map and an empty one read back identically (both nil).
+func marshalStringMap(m map[string]string) string {
+	if len(m) == 0 {
+		return ""
+	}
+	b, err := json.Marshal(m) // map keys are emitted sorted, so the encoding is deterministic
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+func unmarshalStringMap(s string) map[string]string {
+	if s == "" {
+		return nil
+	}
+	var m map[string]string
+	if err := json.Unmarshal([]byte(s), &m); err != nil {
+		return nil
+	}
+	return m
 }
 
 func boolToInt(b bool) int {
@@ -357,8 +379,8 @@ func (r *SQLiteRegistry) RegisterSession(source string, labels map[string]string
 	s := Session{ID: newSessionID(), Source: source, Labels: labels, StartedAtUnix: now, LastSeenUnix: now, Active: true}
 	r.writeMu.Lock()
 	defer r.writeMu.Unlock()
-	_, err := r.db.Exec(`INSERT INTO sessions(id,source,started_at,last_seen,ended_at,active) VALUES(?,?,?,?,0,1)`,
-		s.ID, source, now, now)
+	_, err := r.db.Exec(`INSERT INTO sessions(id,source,labels,started_at,last_seen,ended_at,active) VALUES(?,?,?,?,?,0,1)`,
+		s.ID, source, marshalStringMap(labels), now, now)
 	if err != nil {
 		return Session{}, fmt.Errorf("register session: %w", err)
 	}
@@ -435,7 +457,7 @@ func (r *SQLiteRegistry) Ingest(id string, ev ReportedEvent) (StoredEvent, bool,
 		return StoredEvent{}, false, ErrInvalidKind
 	}
 	agentID := agentKey(ev.AgentID, ev.DisplayName)
-	hash := hashFields([]any{ev.Kind, agentID, ev.DisplayName, ev.TaskID, ev.Tool, ev.TransactionID})
+	hash := eventPayloadHash(agentID, ev)
 
 	r.writeMu.Lock()
 	defer r.writeMu.Unlock()
@@ -470,9 +492,9 @@ func (r *SQLiteRegistry) Ingest(id string, ev ReportedEvent) (StoredEvent, bool,
 	r.seq++
 	seq := r.seq
 	if _, err := tx.Exec(`INSERT INTO events(seq,session_id,event_id,kind,agent_id,display_name,task_id,tool,
-		transaction_id,reported_seq,reported_at,ingested_at,payload_hash) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		transaction_id,reported_seq,reported_at,ingested_at,fields,payload_hash) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		seq, id, ev.EventID, string(ev.Kind), agentID, ev.DisplayName, ev.TaskID, ev.Tool,
-		ev.TransactionID, ev.ReportedSequence, ev.ReportedAtUnix, now, hash); err != nil {
+		ev.TransactionID, ev.ReportedSequence, ev.ReportedAtUnix, now, marshalStringMap(ev.Fields), hash); err != nil {
 		r.seq-- // roll back the in-memory counter too
 		return StoredEvent{}, false, err
 	}
@@ -489,8 +511,10 @@ func (r *SQLiteRegistry) Ingest(id string, ev ReportedEvent) (StoredEvent, bool,
 		return StoredEvent{}, false, err
 	}
 	return StoredEvent{SessionID: id, EventID: ev.EventID, Kind: ev.Kind, AgentID: agentID,
-		DisplayName: ev.DisplayName, TaskID: ev.TaskID, Tool: ev.Tool, IngestSequence: seq,
-		ReportedAtUnix: ev.ReportedAtUnix, IngestedAtUnix: now, Provenance: ProvenanceReported}, true, nil
+		DisplayName: ev.DisplayName, TaskID: ev.TaskID, Tool: ev.Tool, TransactionID: ev.TransactionID,
+		ReportedSequence: ev.ReportedSequence, IngestSequence: seq,
+		ReportedAtUnix: ev.ReportedAtUnix, IngestedAtUnix: now, Provenance: ProvenanceReported,
+		Fields: ev.Fields}, true, nil
 }
 
 // ---- decision ingestion (DERIVED) ----
@@ -503,8 +527,7 @@ func (r *SQLiteRegistry) IngestDecision(id string, d DecisionEvent) (StoredDecis
 		return StoredDecision{}, false, ErrInvalidVerdict
 	}
 	agentID := agentKey(d.AgentID, d.DisplayName)
-	hash := hashFields([]any{d.Verdict, agentID, d.TaskID, d.Tool, d.Constraint, d.Scope, d.TransactionID,
-		d.ProposedFP, d.EvidenceFP, d.Executed, d.Reason, d.CostUSD, d.LatencyMs})
+	hash := decisionPayloadHash(agentID, d)
 
 	r.writeMu.Lock()
 	defer r.writeMu.Unlock()
@@ -519,7 +542,7 @@ func (r *SQLiteRegistry) IngestDecision(id string, d DecisionEvent) (StoredDecis
 		return StoredDecision{}, false, ErrSessionEnded
 	}
 	var prevHash string
-	err = r.db.QueryRow(`SELECT payload_hash FROM decisions WHERE decision_id=?`, d.DecisionID).Scan(&prevHash)
+	err = r.db.QueryRow(`SELECT payload_hash FROM decisions WHERE session_id=? AND decision_id=?`, id, d.DecisionID).Scan(&prevHash)
 	if err == nil {
 		if prevHash != hash {
 			return StoredDecision{}, false, ErrConflict
@@ -538,12 +561,13 @@ func (r *SQLiteRegistry) IngestDecision(id string, d DecisionEvent) (StoredDecis
 	r.seq++
 	seq := r.seq
 	if _, err := tx.Exec(`INSERT INTO decisions(seq,session_id,decision_id,verdict,agent_id,display_name,task_id,
-		tool,constraint_name,scope,transaction_id,proposed_fp,evidence_fp,evidence_trust,executed,auth_state,
-		reason,cost_usd,latency_ms,reported_at,ingested_at,payload_hash)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		tool,constraint_name,scope,transaction_id,proposed_fp,evidence_fp,evidence_provider,evidence_trust,
+		executed,auth_state,reason,cost_usd,latency_ms,retry,reported_at,ingested_at,payload_hash)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		seq, id, d.DecisionID, string(d.Verdict), agentID, d.DisplayName, d.TaskID, d.Tool, d.Constraint,
-		d.Scope, d.TransactionID, d.ProposedFP, d.EvidenceFP, d.EvidenceTrust, boolToInt(d.Executed),
-		d.AuthState, d.Reason, d.CostUSD, d.LatencyMs, d.ReportedAtUnix, now, hash); err != nil {
+		d.Scope, d.TransactionID, d.ProposedFP, d.EvidenceFP, d.EvidenceProvider, d.EvidenceTrust,
+		boolToInt(d.Executed), d.AuthState, d.Reason, d.CostUSD, d.LatencyMs, d.Retry, d.ReportedAtUnix,
+		now, hash); err != nil {
 		r.seq--
 		return StoredDecision{}, false, err
 	}
@@ -585,9 +609,12 @@ func (r *SQLiteRegistry) IngestDecision(id string, d DecisionEvent) (StoredDecis
 		return StoredDecision{}, false, err
 	}
 	return StoredDecision{SessionID: id, DecisionID: d.DecisionID, Verdict: d.Verdict, AgentID: agentID,
-		DisplayName: d.DisplayName, TaskID: d.TaskID, Tool: d.Tool, Scope: d.Scope, Executed: d.Executed,
-		Reason: d.Reason, CostUSD: d.CostUSD, LatencyMs: d.LatencyMs, IngestSequence: seq,
-		ReportedAtUnix: d.ReportedAtUnix, IngestedAtUnix: now, Provenance: ProvenanceDerived}, true, nil
+		DisplayName: d.DisplayName, TaskID: d.TaskID, Tool: d.Tool, Constraint: d.Constraint, Scope: d.Scope,
+		TransactionID: d.TransactionID, ProposedFP: d.ProposedFP, EvidenceFP: d.EvidenceFP,
+		EvidenceProvider: d.EvidenceProvider, EvidenceTrust: d.EvidenceTrust, Executed: d.Executed,
+		AuthState: d.AuthState, Reason: d.Reason, CostUSD: d.CostUSD, LatencyMs: d.LatencyMs, Retry: d.Retry,
+		IngestSequence: seq, ReportedAtUnix: d.ReportedAtUnix, IngestedAtUnix: now,
+		Provenance: ProvenanceDerived}, true, nil
 }
 
 // ---- task lifecycle (durable, every transition preserved) ----
@@ -597,7 +624,7 @@ func (r *SQLiteRegistry) StartTask(sessionID string, ts TaskStart) error {
 		return ErrMissingTaskID
 	}
 	agentID := agentKey(ts.AgentID, ts.DisplayName)
-	hash := hashFields([]any{agentID, ts.DisplayName, ts.Description})
+	hash := taskPayloadHash(agentID, ts)
 	r.writeMu.Lock()
 	defer r.writeMu.Unlock()
 	exists, active, err := r.sessionActive(sessionID)
@@ -837,22 +864,23 @@ func (r *SQLiteRegistry) resolveAgentRow(ref string) (agentState, bool) {
 // history by the global seq.
 func (r *SQLiteRegistry) taskTimeline(taskID string) []TimelineEntry {
 	var tl []TimelineEntry
-	if rows, err := r.db.Query(`SELECT seq,kind,tool,ingested_at FROM events WHERE task_id=?`, taskID); err == nil {
+	if rows, err := r.db.Query(`SELECT seq,kind,tool,ingested_at,display_name FROM events WHERE task_id=?`, taskID); err == nil {
 		for rows.Next() {
 			var e TimelineEntry
 			var kind string
-			rows.Scan(&e.Seq, &kind, &e.Tool, &e.AtUnix)
+			rows.Scan(&e.Seq, &kind, &e.Tool, &e.AtUnix, &e.Actor)
 			e.Kind, e.Provenance, e.Detail = "proposal", ProvenanceReported, kind
 			tl = append(tl, e)
 		}
 		rows.Close()
 	}
-	if rows, err := r.db.Query(`SELECT seq,verdict,tool,scope,reason,evidence_fp,executed,cost_usd,latency_ms,ingested_at
-		FROM decisions WHERE task_id=?`, taskID); err == nil {
+	if rows, err := r.db.Query(`SELECT seq,verdict,tool,scope,reason,evidence_fp,executed,cost_usd,latency_ms,ingested_at,
+		display_name FROM decisions WHERE task_id=?`, taskID); err == nil {
 		for rows.Next() {
 			var e TimelineEntry
 			var exec int
-			rows.Scan(&e.Seq, &e.Verdict, &e.Tool, &e.Scope, &e.Reason, &e.EvidenceFP, &exec, &e.CostUSD, &e.LatencyMs, &e.AtUnix)
+			rows.Scan(&e.Seq, &e.Verdict, &e.Tool, &e.Scope, &e.Reason, &e.EvidenceFP, &exec, &e.CostUSD, &e.LatencyMs,
+				&e.AtUnix, &e.Actor)
 			e.Kind, e.Provenance, e.Executed = "decision", ProvenanceDerived, exec == 1
 			tl = append(tl, e)
 		}

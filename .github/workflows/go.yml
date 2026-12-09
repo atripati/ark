@@ -49,6 +49,36 @@ jobs:
       - name: Race-test the supervision core
         run: go test -race $CORE
 
+  # The live control plane (fleet observability) is concurrent and owns a durable store, so it gets
+  # its own vet + test + race gate. It is deliberately NOT part of the supervision core above: it
+  # makes no authorization decision, and a failure here must not read as a kernel regression.
+  control-plane:
+    name: control-plane (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26'
+          cache: false
+      - name: Vet the control plane
+        run: go vet ./pkg/controlplane/...
+      - name: Test the control plane
+        run: go test ./pkg/controlplane/...
+      - name: Race-test the control plane
+        run: go test -race ./pkg/controlplane/...
+      - name: The SDK bridge must not link the control plane or its SQLite dependency
+        run: |
+          set -euo pipefail
+          if go list -deps ./cmd/ark-bridge | grep -E 'modernc.org|pkg/controlplane'; then
+            echo "::error::cmd/ark-bridge now depends on the control plane or SQLite; the wheel must stay free of both"
+            exit 1
+          fi
+
   # Broader gate: the whole module builds and its tests pass. Kept separate so a failure in an
   # unrelated package is distinguishable from a supervision-core regression above.
   full-module:

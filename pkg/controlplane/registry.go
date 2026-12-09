@@ -2,7 +2,9 @@ package controlplane
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"sort"
 	"strings"
@@ -156,28 +158,30 @@ type DecisionEvent struct {
 }
 
 type StoredDecision struct {
-	SessionID      string
-	DecisionID     string
-	Verdict        Verdict
-	AgentID        string
-	DisplayName    string
-	TaskID         string
-	Tool           string
-	Constraint     string
-	Scope          string
-	TransactionID  string
-	ProposedFP     string
-	EvidenceFP     string
-	EvidenceTrust  string
-	Executed       bool
-	AuthState      string
-	Reason         string
-	CostUSD        float64
-	LatencyMs      float64
-	IngestSequence uint64
-	ReportedAtUnix int64
-	IngestedAtUnix int64
-	Provenance     Provenance
+	SessionID        string
+	DecisionID       string
+	Verdict          Verdict
+	AgentID          string
+	DisplayName      string
+	TaskID           string
+	Tool             string
+	Constraint       string
+	Scope            string
+	TransactionID    string
+	ProposedFP       string
+	EvidenceFP       string
+	EvidenceProvider string
+	EvidenceTrust    string
+	Executed         bool
+	AuthState        string
+	Reason           string
+	CostUSD          float64
+	LatencyMs        float64
+	Retry            int
+	IngestSequence   uint64
+	ReportedAtUnix   int64
+	IngestedAtUnix   int64
+	Provenance       Provenance
 }
 
 // TaskStart begins a measured task for an agent (token-gated).
@@ -244,6 +248,41 @@ type Registry interface {
 	Expire(ttl time.Duration) int
 }
 
+// ---- strict idempotency (shared by every Registry implementation) ----
+//
+// An id may be re-sent (a client retrying after a timeout): the identical payload is a no-op. The
+// same id carrying a DIFFERENT payload is never merged or silently dropped — it is ErrConflict, so
+// two writers disagreeing about a fact is loud. The hash covers every semantic field the ingest API
+// accepts. Transport metadata a client may legitimately regenerate on retry (reported timestamps
+// and the reported sequence) is excluded.
+
+// ErrConflict is returned when a record id is reused with a different payload.
+var ErrConflict = errors.New("controlplane: id reused with a conflicting payload")
+
+func payloadHash(v any) string {
+	b, _ := json.Marshal(v) // maps marshal with sorted keys, so the encoding is deterministic
+	h := sha256.Sum256(b)
+	return hex.EncodeToString(h[:])
+}
+
+func eventPayloadHash(agentID string, ev ReportedEvent) string {
+	fields := ev.Fields
+	if len(fields) == 0 {
+		fields = nil // an absent map and an empty one are the same payload
+	}
+	return payloadHash([]any{ev.Kind, agentID, ev.DisplayName, ev.TaskID, ev.Tool, ev.TransactionID, fields})
+}
+
+func decisionPayloadHash(agentID string, d DecisionEvent) string {
+	return payloadHash([]any{d.Verdict, agentID, d.DisplayName, d.TaskID, d.Tool, d.Constraint, d.Scope,
+		d.TransactionID, d.ProposedFP, d.EvidenceFP, d.EvidenceProvider, d.EvidenceTrust, d.Executed,
+		d.AuthState, d.Reason, d.CostUSD, d.LatencyMs, d.Retry})
+}
+
+func taskPayloadHash(agentID string, ts TaskStart) string {
+	return payloadHash([]any{agentID, ts.DisplayName, ts.Description})
+}
+
 // ---- in-memory implementation ----
 
 type MemRegistry struct {
@@ -265,8 +304,8 @@ type MemRegistry struct {
 
 type sessionState struct {
 	s       Session
-	seen    map[string]struct{}
-	seenDec map[string]struct{}
+	seen    map[string]string // event id -> payload hash
+	seenDec map[string]string // decision id -> payload hash
 }
 
 type agentState struct {
@@ -296,8 +335,9 @@ type taskState struct {
 	verified                              bool
 	costUSD                               float64
 
-	hadRejection       bool // >=1 non-ALLOW decision
-	allowExecutedAfter bool // an ALLOW with Executed=true occurred after a rejection
+	payloadHash        string // identity of the task-start payload (strict idempotency)
+	hadRejection       bool   // >=1 non-ALLOW decision
+	allowExecutedAfter bool   // an ALLOW with Executed=true occurred after a rejection
 	timeline           []TimelineEntry
 }
 
@@ -351,7 +391,7 @@ func (r *MemRegistry) RegisterSession(source string, labels map[string]string) (
 	now := r.now().Unix()
 	s := Session{ID: r.idgen(), Source: source, Labels: labels, StartedAtUnix: now, LastSeenUnix: now, Active: true}
 	r.mu.Lock()
-	r.sessions[s.ID] = &sessionState{s: s, seen: make(map[string]struct{}), seenDec: make(map[string]struct{})}
+	r.sessions[s.ID] = &sessionState{s: s, seen: make(map[string]string), seenDec: make(map[string]string)}
 	r.mu.Unlock()
 	return s, nil
 }
@@ -400,10 +440,14 @@ func (r *MemRegistry) Ingest(id string, ev ReportedEvent) (StoredEvent, bool, er
 	if !st.s.Active {
 		return StoredEvent{}, false, ErrSessionEnded
 	}
-	if _, dup := st.seen[ev.EventID]; dup {
+	hash := eventPayloadHash(agentKey(ev.AgentID, ev.DisplayName), ev)
+	if prev, dup := st.seen[ev.EventID]; dup {
+		if prev != hash {
+			return StoredEvent{}, false, ErrConflict
+		}
 		return StoredEvent{}, false, nil
 	}
-	st.seen[ev.EventID] = struct{}{}
+	st.seen[ev.EventID] = hash
 	r.ingestSeq++
 	r.events++
 	now := r.now().Unix()
@@ -445,10 +489,14 @@ func (r *MemRegistry) IngestDecision(id string, d DecisionEvent) (StoredDecision
 	if !st.s.Active {
 		return StoredDecision{}, false, ErrSessionEnded
 	}
-	if _, dup := st.seenDec[d.DecisionID]; dup {
+	hash := decisionPayloadHash(agentKey(d.AgentID, d.DisplayName), d)
+	if prev, dup := st.seenDec[d.DecisionID]; dup {
+		if prev != hash {
+			return StoredDecision{}, false, ErrConflict
+		}
 		return StoredDecision{}, false, nil
 	}
-	st.seenDec[d.DecisionID] = struct{}{}
+	st.seenDec[d.DecisionID] = hash
 	r.ingestSeq++
 	r.decisions++
 	switch d.Verdict {
@@ -514,8 +562,9 @@ func (r *MemRegistry) IngestDecision(id string, d DecisionEvent) (StoredDecision
 	stored := StoredDecision{
 		SessionID: id, DecisionID: d.DecisionID, Verdict: d.Verdict, AgentID: a.id, DisplayName: a.displayName,
 		TaskID: d.TaskID, Tool: d.Tool, Constraint: d.Constraint, Scope: d.Scope, TransactionID: d.TransactionID,
-		ProposedFP: d.ProposedFP, EvidenceFP: d.EvidenceFP, EvidenceTrust: d.EvidenceTrust, Executed: d.Executed,
-		AuthState: d.AuthState, Reason: d.Reason, CostUSD: d.CostUSD, LatencyMs: d.LatencyMs,
+		ProposedFP: d.ProposedFP, EvidenceFP: d.EvidenceFP, EvidenceProvider: d.EvidenceProvider,
+		EvidenceTrust: d.EvidenceTrust, Executed: d.Executed,
+		AuthState: d.AuthState, Reason: d.Reason, CostUSD: d.CostUSD, LatencyMs: d.LatencyMs, Retry: d.Retry,
 		IngestSequence: r.ingestSeq, ReportedAtUnix: d.ReportedAtUnix, IngestedAtUnix: now, Provenance: ProvenanceDerived,
 	}
 	return stored, true, nil
@@ -534,14 +583,19 @@ func (r *MemRegistry) StartTask(sessionID string, ts TaskStart) error {
 	if !st.s.Active {
 		return ErrSessionEnded
 	}
-	if _, exists := r.tasks[ts.TaskID]; exists {
+	hash := taskPayloadHash(agentKey(ts.AgentID, ts.DisplayName), ts)
+	if prev, exists := r.tasks[ts.TaskID]; exists {
+		if prev.payloadHash != hash {
+			return ErrConflict // same task id, different agent or description
+		}
 		return nil // idempotent start
 	}
 	now := r.now().Unix()
 	st.s.LastSeenUnix = now
 	a := r.agentFor(ts.AgentID, ts.DisplayName)
 	t := &taskState{
-		id: ts.TaskID, agentID: a.id, displayName: a.displayName, description: ts.Description,
+		payloadHash: hash,
+		id:          ts.TaskID, agentID: a.id, displayName: a.displayName, description: ts.Description,
 		startedAt: now, status: TaskInProgress,
 		timeline: []TimelineEntry{{Seq: r.ingestSeq, Kind: "task_start", Actor: a.displayName, AtUnix: now, Detail: ts.Description}},
 	}

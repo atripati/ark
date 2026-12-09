@@ -141,6 +141,8 @@ func (s *Server) handleTaskStart(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "session already ended")
 	case errors.Is(err, ErrMissingTaskID):
 		writeErr(w, http.StatusBadRequest, "task_id is required")
+	case errors.Is(err, ErrConflict):
+		writeErr(w, http.StatusConflict, "task_id already used with a different agent or description")
 	case err != nil:
 		writeErr(w, http.StatusBadRequest, err.Error())
 	default:
@@ -273,6 +275,11 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, ErrSessionEnded):
 			writeErr(w, http.StatusConflict, "session already ended")
 			return
+		case errors.Is(err, ErrConflict):
+			// Same id, different payload: refuse loudly rather than merge or drop. Records earlier in
+			// this batch are already stored; re-sending the corrected batch is safe (they are no-ops).
+			writeErr(w, http.StatusConflict, "id already used with a different payload")
+			return
 		case err != nil:
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
@@ -343,6 +350,11 @@ func (s *Server) handleDecisions(w http.ResponseWriter, r *http.Request) {
 			return
 		case errors.Is(err, ErrSessionEnded):
 			writeErr(w, http.StatusConflict, "session already ended")
+			return
+		case errors.Is(err, ErrConflict):
+			// Same id, different payload: refuse loudly rather than merge or drop. Records earlier in
+			// this batch are already stored; re-sending the corrected batch is safe (they are no-ops).
+			writeErr(w, http.StatusConflict, "id already used with a different payload")
 			return
 		case err != nil:
 			writeErr(w, http.StatusBadRequest, err.Error())
